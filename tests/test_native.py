@@ -574,6 +574,31 @@ def test_unavailable_store_does_not_guess_or_repair(native, kind):
     assert file_bytes(native.home) == before
 
 
+@pytest.mark.parametrize("table,column", [
+    ("tasks", "branch_name"), ("task_runs", "metadata"), ("task_events", "payload"),
+])
+def test_unsupported_required_column_is_distinct(native, table, column):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    # Keep a real native store; vary only one required column's name.
+    native.conn.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO private_renamed_column")
+    native.conn.commit()
+    native.conn.close()
+    paths, before = set(native.home.rglob("*")), file_bytes(native.home)
+    attempted = []
+    token = AUDIT.set(attempted)
+    try:
+        result = native.query()
+    finally:
+        AUDIT.reset(token)
+    assert attempted == []
+    assert set(native.home.rglob("*")) == paths and file_bytes(native.home) == before
+    assert result == {"ok": False, "error": "store_schema_unsupported"}
+    cli_result = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
+    assert cli_result.returncode == 1, cli_result.stdout + cli_result.stderr
+    assert json.loads(cli_result.stdout) == result
+
+
 def test_live_wal_reads_committed_wal_only_state(native):
     assert native.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert native.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
