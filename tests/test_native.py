@@ -599,6 +599,59 @@ def test_unsupported_required_column_is_distinct(native, table, column):
     assert json.loads(cli_result.stdout) == result
 
 
+@pytest.mark.parametrize("table", ["tasks", "task_runs", "task_events"])
+def test_missing_required_table_is_unsupported(native, table):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    native.conn.execute(f"ALTER TABLE {table} RENAME TO private_unrelated_table")
+    native.conn.commit()
+    native.conn.close()
+    before = file_bytes(native.home)
+    assert native.query() == {"ok": False, "error": "store_schema_unsupported"}
+    assert file_bytes(native.home) == before
+
+
+def test_compatible_schema_is_not_a_release_fingerprint(native):
+    native.claim()
+    native.conn.execute("CREATE TABLE unrelated_extension (private_value TEXT)")
+    native.conn.execute("ALTER TABLE task_runs ADD COLUMN unrelated_extension TEXT")
+    native.conn.execute("ALTER TABLE tasks RENAME COLUMN title TO unused_title")
+    native.conn.execute("PRAGMA user_version=123")
+    native.conn.commit()
+    result = native.query()
+    assert result["ok"] and result["context"]["phase"] == "builder", result
+
+
+def test_policy_schema_requirements_follow_actual_reads(native, monkeypatch):
+    native.claim()
+    native.conn.execute("ALTER TABLE task_events RENAME TO private_unrelated_table")
+    native.conn.execute("ALTER TABLE task_runs RENAME COLUMN metadata TO unused_metadata")
+    native.conn.execute("ALTER TABLE task_runs RENAME COLUMN started_at TO unused_started_at")
+    native.conn.commit()
+    # Unpinned policy reads do not need even an existing board database.
+    assert native.query("delivery_policy_check", board="missing")["ok"]
+    assert not (native.home / "kanban" / "boards" / "missing").exists()
+    assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
+    pin(native, monkeypatch, "builder")
+    assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
+    assert native.query() == {"ok": False, "error": "store_schema_unsupported"}
+    # Pinned policy still validates the columns used for worker identity.
+    native.conn.execute("ALTER TABLE task_runs RENAME COLUMN profile TO unused_profile")
+    native.conn.commit()
+    assert native.query("delivery_policy_check") == {"ok": False, "error": "store_schema_unsupported"}
+
+
+def test_locked_store_is_unavailable_not_unsupported(native):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    native.conn.execute("BEGIN EXCLUSIVE")
+    try:
+        assert native.query() == {"ok": False, "error": "native_store_unavailable"}
+    finally:
+        native.conn.rollback()
+    assert native.query()["context"]["phase"] == "builder"
+
+
 def test_live_wal_reads_committed_wal_only_state(native):
     assert native.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert native.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
