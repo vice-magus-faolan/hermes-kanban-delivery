@@ -611,6 +611,40 @@ def test_missing_required_table_is_unsupported(native, table):
     assert file_bytes(native.home) == before
 
 
+@pytest.mark.parametrize("column,compatible", [("TASK_ID", True), ("tas\u212a_id", False)])
+def test_required_columns_follow_sqlite_ascii_case_rules(native, monkeypatch, column, compatible):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    pin(native, monkeypatch, "builder")
+    expected_context = native.query()
+    expected_policy = native.query("delivery_policy_check")
+    assert expected_context["ok"] and expected_context["context"]["run_id"] == native.run
+    assert expected_policy["ok"] and expected_policy["policy"]["state"] == "valid"
+    # task_id is filtered, not projected: ASCII case changes remain readable.
+    # The Kelvin sign folds to ASCII k in Python, but is distinct in SQLite.
+    native.conn.execute(f'ALTER TABLE task_runs RENAME COLUMN task_id TO "{column}"')
+    native.conn.commit()
+    native.conn.close()
+    paths, before = set(native.home.rglob("*")), file_bytes(native.home)
+    attempted = []
+    token = AUDIT.set(attempted)
+    try:
+        result = native.query()
+        policy = native.query("delivery_policy_check")
+    finally:
+        AUDIT.reset(token)
+    assert attempted == []
+    assert set(native.home.rglob("*")) == paths and file_bytes(native.home) == before
+    if compatible:
+        assert result == expected_context
+        assert policy == expected_policy
+    else:
+        assert result == policy == {"ok": False, "error": "store_schema_unsupported"}
+    cli_result = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
+    assert cli_result.returncode == (0 if compatible else 1), cli_result.stdout + cli_result.stderr
+    assert json.loads(cli_result.stdout) == result
+
+
 def test_compatible_schema_is_not_a_release_fingerprint(native):
     native.claim()
     native.conn.execute("CREATE TABLE unrelated_extension (private_value TEXT)")
