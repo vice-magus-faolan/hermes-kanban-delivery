@@ -18,6 +18,7 @@ PINS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB")
 MAX_RUNS = 128
 MAX_EVENTS = 512
 EVENT_KINDS = ("claimed", "review_requested", "changes_requested", "completed")
+SQLITE_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 # Match the SELECTs below, not a release fingerprint or the full native schema.
 WORKER_SCHEMA = {
@@ -115,8 +116,10 @@ def check_schema(conn, required: dict[str, set[str]]) -> None:
     for table, columns in required.items():
         # Table names are code-owned constants. No exception-text classification:
         # unreadable, corrupt and locked stores still propagate SQLite errors.
-        present = {row["name"] for row in conn.execute(f"PRAGMA main.table_info({table})")}
-        if not columns <= present:
+        # SQLite ignores ASCII case only, unlike Python lower()/casefold().
+        present = {row["name"].translate(SQLITE_ASCII_LOWER)
+                   for row in conn.execute(f"PRAGMA main.table_info({table})")}
+        if not {column.translate(SQLITE_ASCII_LOWER) for column in columns} <= present:
             raise QueryError("store_schema_unsupported")
 
 
