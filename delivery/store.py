@@ -18,6 +18,18 @@ PINS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB")
 MAX_RUNS = 128
 MAX_EVENTS = 512
 EVENT_KINDS = ("claimed", "review_requested", "changes_requested", "completed")
+SQLITE_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+# Match the SELECTs below, not a release fingerprint or the full native schema.
+WORKER_SCHEMA = {
+    "tasks": {"id", "status", "assignee", "current_run_id", "workspace_kind", "workspace_path", "branch_name"},
+    "task_runs": {"id", "task_id", "profile", "status", "outcome", "ended_at"},
+}
+CONTEXT_SCHEMA = {
+    **WORKER_SCHEMA,
+    "task_runs": WORKER_SCHEMA["task_runs"] | {"started_at", "metadata"},
+    "task_events": {"id", "task_id", "run_id", "kind", "payload"},
+}
 
 
 def selection(params: dict, bound_home: Path, allowed: object) -> tuple[Path, str, str | None, int | None]:
@@ -99,6 +111,18 @@ def snapshot(filename: Path):
         yield conn
 
 
+def check_schema(conn, required: dict[str, set[str]]) -> None:
+    """Validate only this read's columns within its already-bounded snapshot."""
+    for table, columns in required.items():
+        # Table names are code-owned constants. No exception-text classification:
+        # unreadable, corrupt and locked stores still propagate SQLite errors.
+        # SQLite ignores ASCII case only, unlike Python lower()/casefold().
+        present = {row["name"].translate(SQLITE_ASCII_LOWER)
+                   for row in conn.execute(f"PRAGMA main.table_info({table})")}
+        if not {column.translate(SQLITE_ASCII_LOWER) for column in columns} <= present:
+            raise QueryError("store_schema_unsupported")
+
+
 def task_row(conn, task_id: str) -> dict:
     row = conn.execute(
         "SELECT id,status,assignee,current_run_id,workspace_kind,workspace_path,branch_name "
@@ -116,6 +140,7 @@ def worker_check(conn, task_id: str | None, run_id: int | None) -> None:
 
     if task_id is None:
         raise QueryError("worker_identity_incomplete")
+    check_schema(conn, WORKER_SCHEMA)
     task = task_row(conn, task_id)
     row = conn.execute("SELECT profile,status,outcome,ended_at FROM task_runs WHERE task_id=? AND id=?",
                        (task_id, run_id)).fetchone()

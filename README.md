@@ -41,6 +41,12 @@ coordination protocol.
 `store_missing` means a regular existing store could not be discovered, including
 when directory-search permissions make the path inaccessible; it does not prove
 that no database or task exists. The plugin creates nothing in that case.
+`store_schema_unsupported` means a table or column required by this query is
+missing from the readable SQLite snapshot. Unrelated extra tables and columns
+are allowed; this is not a release-version or database-integrity check. Ask the
+store owner to confirm the Hermes version and use a plugin version verified for
+that store's schema. Do not rename columns or edit live board files to make the
+query pass: the plugin never initializes, migrates or repairs the database.
 `native_store_unavailable` covers errors SQLite reports for unreadable/corrupt stores,
 unavailable bookkeeping/recovery or lock contention. It does not mean a task is
 missing or its policy invalid. There are no header/sidecar-evidence error guesses.
@@ -138,11 +144,14 @@ unrelated role history and a capped event tail. `delivery/store.py` is therefore
 a narrow read-only SQLite compatibility adapter for the four tested release
 schemas. It uses task-local parameterized SELECTs in one snapshot, `mode=ro` and
 `query_only`, without schema repair or lifecycle SQL writes. Native profile/root
-and dispatcher-ownership helpers retain their existing scope semantics. Schema
-changes require re-verification. Query connections use native lifecycle tracking
-and close only their own handle. No raw database/header/sidecar descriptor is
-opened, avoiding process-wide raw-close lock loss for both tracked and plain
-same-process SQLite holders. Tracking protects the query's own lifetime from
+and dispatcher-ownership helpers retain their existing scope semantics. Required
+columns are checked in the same bounded snapshot as their reads; pinned policy
+checks require only worker-identity columns, while unpinned policy checks do not
+open a database. Schema changes require re-verification. Query connections use
+native lifecycle tracking and close only their own handle. No raw database,
+header or sidecar descriptor is opened, avoiding process-wide raw-close lock
+loss for both tracked and plain same-process SQLite holders. Tracking protects
+the query's own lifetime from
 cooperating native probes; it cannot control unrelated raw I/O by other code.
 Each snapshot has a one-second SQLite lock wait and a bounded progress budget;
 there are no retries. A pinned worker's policy validation and final context use
