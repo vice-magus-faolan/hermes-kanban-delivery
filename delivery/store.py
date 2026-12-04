@@ -124,8 +124,11 @@ def check_schema(conn, required: dict[str, set[str]]) -> None:
 
 
 def task_row(conn, task_id: str) -> dict:
+    # SQLite resolves case-insensitively, but dict(row) preserves declared names.
+    # Explicit aliases keep every projection's keys independent of schema case.
     row = conn.execute(
-        "SELECT id,status,assignee,current_run_id,workspace_kind,workspace_path,branch_name "
+        "SELECT id AS id,status AS status,assignee AS assignee,current_run_id AS current_run_id,"
+        "workspace_kind AS workspace_kind,workspace_path AS workspace_path,branch_name AS branch_name "
         "FROM tasks WHERE id=?", (task_id,),
     ).fetchone()
     if row is None:
@@ -142,7 +145,8 @@ def worker_check(conn, task_id: str | None, run_id: int | None) -> None:
         raise QueryError("worker_identity_incomplete")
     check_schema(conn, WORKER_SCHEMA)
     task = task_row(conn, task_id)
-    row = conn.execute("SELECT profile,status,outcome,ended_at FROM task_runs WHERE task_id=? AND id=?",
+    row = conn.execute("SELECT profile AS profile,status AS status,outcome AS outcome,ended_at AS ended_at "
+                       "FROM task_runs WHERE task_id=? AND id=?",
                        (task_id, run_id)).fetchone()
     if task["status"] != "running" or task["current_run_id"] != run_id or row is None:
         raise QueryError("worker_run_stale")
@@ -152,13 +156,15 @@ def worker_check(conn, task_id: str | None, run_id: int | None) -> None:
 
 def history(conn, task_id: str) -> tuple[list[dict], list[dict]]:
     runs = conn.execute(
-        "SELECT id,profile,status,outcome,started_at,ended_at,"
+        "SELECT id AS id,profile AS profile,status AS status,outcome AS outcome,"
+        "started_at AS started_at,ended_at AS ended_at,"
         "CASE WHEN length(metadata)<=65536 THEN metadata ELSE '{}' END AS metadata,"
         "length(metadata) AS metadata_size FROM task_runs WHERE task_id=? ORDER BY id LIMIT ?",
         (task_id, MAX_RUNS + 1),
     ).fetchall()
     events = conn.execute(
-        "SELECT id,run_id,kind,CASE WHEN length(payload)<=65536 THEN payload ELSE '{}' END AS payload,"
+        "SELECT id AS id,run_id AS run_id,kind AS kind,"
+        "CASE WHEN length(payload)<=65536 THEN payload ELSE '{}' END AS payload,"
         "length(payload) AS payload_size FROM task_events WHERE task_id=? "
         "AND kind IN (?,?,?,?) ORDER BY id LIMIT ?", (task_id, *EVENT_KINDS, MAX_EVENTS + 1),
     ).fetchall()
