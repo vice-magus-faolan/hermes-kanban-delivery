@@ -59,21 +59,75 @@ files or force a journal change to make an observation succeed.
 ## Install and query
 
 This is a native directory plugin with no third-party Python runtime dependencies.
-The supported test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1 and v0.23.3
-on Linux x86-64.
+The test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1, v0.23.3 and
+v0.23.6 on Linux x86-64. The pinned first-use check below is for v0.23.6;
+the older targets test admission and queries from the installed directory.
 Other releases and architectures are not verified.
-Verification separates online native dependency/plugin admission during image
-setup from network-denied product queries; it never activates a live profile.
-Use native in-process plugin
-loading for the CLI adapter; Hermes plugin-host isolation does not expose CLI
-registrations. This plugin does not change that setting or bypass isolation.
+
+### First use on stock Hermes v0.23.6
+
+Run as the board database owner, without `sudo`. Use the same Hermes profile for
+installation and queries. The CLI requires normal in-process plugin loading (the
+stock default); Hermes plugin-host isolation does not expose plugin CLI commands.
+Do not relax a profile's isolation to make the commands appear.
+
+For a new installation, choose a trusted full commit SHA. This example pins a
+delivered revision. Review the source before enabling it:
 
 ```sh
-hermes plugins install vice-magus-faolan/hermes-kanban-delivery --no-enable
-hermes plugins enable kanban-delivery
+hermes plugins install vice-magus-faolan/hermes-kanban-delivery \
+  --ref 7b286cbdba156b68cb6fd002ceaa3b9b38a003c7 --enable
+hermes plugins list --enabled --plain
+```
+
+Check that the fresh listing shows `kanban-delivery` enabled at the expected
+`git pinned@` revision. Installation alone, even with a zero exit status, does
+not prove activation. On stock v0.23.6 the separate `--no-enable` install
+succeeded in isolated checks, but the later `plugins enable` refused with
+`SelectionRaced` (configuration digest mismatch). This is not a fix for that
+two-command path. If admission refuses, stop; don't force installation or edit
+the plugin selection by hand. CI uses the same one-command installer with a
+local Git source containing the candidate's packaged bytes, then runs fresh
+queries with networking disabled.
+
+### Select a board and task
+
+Use an existing native board and a literal task ID from that board. Put the v2
+policy in `kanban/delivery-policy.json` under the **shared Hermes root**
+(`~/.hermes` by default), not under a named profile. If a policy already exists,
+use its board entry or ask its owner to add one; do not replace the file. For a
+disposable board named `project`, a minimal PR-only Git policy looks like this:
+
+```json
+{
+  "policy_version": 2,
+  "boards": {
+    "project": {
+      "mode": "git",
+      "transport": "local",
+      "repository": "/absolute/path/to/project",
+      "integration_target_ref": "refs/heads/main",
+      "local_target_integration": false,
+      "review": {"required": true, "allowed_profiles": ["reviewer"]}
+    }
+  }
+}
+```
+
+Substitute the real source path, target ref and authorized reviewer profile for
+your board. Outside a worker, pass the exact board slug explicitly. In the second
+command, replace `t_example` with the exact ID of a task that has native lifecycle
+history, for example one currently claimed by a builder:
+
+```sh
 hermes delivery policy-check --board project
 hermes delivery context --board project --task-id t_example
 ```
+
+Expect `ok: true`, `policy.state: valid` and the selected policy in both replies.
+Context also reports the task ID and the evidenced phase (`builder` in the claimed
+example). Both say `authority: observation_only` and
+`effect_clearance: not_established`. The queries do not change delivery records.
 
 Enable the `kanban_delivery` toolset in the selected profile to expose model tools
 `delivery_policy_check` and `delivery_context`. They accept only `board` and,
@@ -141,7 +195,7 @@ report lists to 16 identities. Diagnostics are code-authored, never raw exceptio
 
 Stock native `connect` can initialize/migrate, and `kanban_show` includes prose,
 unrelated role history and a capped event tail. `delivery/store.py` is therefore
-a narrow read-only SQLite compatibility adapter for the four tested release
+a narrow read-only SQLite compatibility adapter for the five tested release
 schemas. It uses task-local parameterized SELECTs in one snapshot, `mode=ro` and
 `query_only`, without schema repair or lifecycle SQL writes. Native profile/root
 and dispatcher-ownership helpers retain their existing scope semantics. Required

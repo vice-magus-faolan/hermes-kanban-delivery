@@ -18,6 +18,7 @@ from hermes_cli.kanban_db_connect import connect
 from hermes_cli.sqlite_safe_read import connect_tracked, has_live_connection
 
 ROOT = Path(__file__).resolve().parents[1]
+FIRST_USE_TARGET = "v0.23.6"
 SHA = "a" * 40
 OTHER = "b" * 40
 AUDIT = contextvars.ContextVar("query_audit", default=None)
@@ -54,17 +55,26 @@ def installed(tmp_path_factory):
     home = tmp_path_factory.mktemp("installed")
     admitted = Path("/opt/fixture/home")
     source = admitted / "plugins" / "kanban-delivery"
+    pinned_install = os.environ.get("DELIVERY_EXPECTED_HERMES") == FIRST_USE_TARGET
+    plugin = home / "plugins" / "kanban-delivery"
+    # Do not carry Git internals or bytecode generated during online admission
+    # into the offline process. The pin's native provenance record is separate.
+    ignore = shutil.ignore_patterns(".git", "__pycache__") if pinned_install else None
+    shutil.copytree(source, plugin, ignore=ignore)
     # A stale image must not test new code using an earlier admission result.
     expected = {"plugin.yaml", "__init__.py", *(str(p.relative_to(ROOT)) for p in (ROOT / "delivery").glob("*.py"))}
-    actual = {str(p.relative_to(source)) for p in source.rglob("*") if p.is_file()}
+    actual = {str(p.relative_to(plugin)) for p in plugin.rglob("*") if p.is_file()}
     assert actual == expected
     for filename in expected:
-        assert (source / filename).read_bytes() == (ROOT / filename).read_bytes(), filename
+        assert (plugin / filename).read_bytes() == (ROOT / filename).read_bytes(), filename
     previous = dict(os.environ)
     try:
         os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
         shutil.copyfile(admitted / "config.yaml", home / "config.yaml")
-        shutil.copytree(source, home / "plugins" / "kanban-delivery")
+        if pinned_install:
+            # Carry the fresh install's provenance into the offline container.
+            record = source.parent / ".install-metadata.json"
+            shutil.copyfile(record, home / "plugins" / record.name)
         status = cli("plugins", "list")
         assert "kanban-delivery" in status.stdout
         yield home
@@ -177,6 +187,50 @@ def test_native_safe_wal_runtime(native, capsys):
     with capsys.disabled():
         print(f"\nNative runtime: Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, "
               f"executable={sys.executable}, uid={os.getuid()}, journal=wal")
+
+
+@pytest.mark.skipif(os.environ.get("DELIVERY_EXPECTED_HERMES") != FIRST_USE_TARGET,
+                    reason="pinned native first use is verified on stock v0.23.6")
+def test_pinned_install_answers_first_queries(native, capsys):
+    assert os.getuid() == 65532
+    revision = Path("/opt/fixture/revision").read_text().strip()
+    record = json.loads((native.home / "plugins" / ".install-metadata.json").read_text())["kanban-delivery"]
+    assert len(revision) == 40 and record["revision"] == revision and record["pinned"] is True
+    listing = json.loads(cli("plugins", "list", "--enabled", "--json").stdout)
+    plugin, = [entry for entry in listing if entry["name"] == "kanban-delivery"]
+    assert plugin["status"] == "enabled" and plugin["source"] == f"git pinned@{revision[:8]}"
+
+    with closing(native.conn) as conn:
+        run_id = native.claim()
+        filename = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+        committed = tuple(conn.iterdump())
+    policy_bytes = native.policy.read_bytes()
+
+    raw_policy = cli("delivery", "policy-check", "--board", native.board).stdout
+    raw_context = cli("delivery", "context", "--board", native.board, "--task-id", native.task).stdout
+    assert "PRIVATE_" not in raw_policy + raw_context
+    policy, context = json.loads(raw_policy), json.loads(raw_context)
+    for result in (policy, context):
+        assert result["ok"] is True and result["board"] == native.board, result
+        assert result["authority"] == "observation_only"
+        assert result["effect_clearance"] == "not_established"
+        assert result["policy"] == policy["policy"]
+    selected = policy["policy"]
+    assert selected["state"] == "valid" and selected["policy_version"] == 2
+    assert selected["config"]["transport"] == "local"
+    assert selected["config"]["repository"] == "/synthetic/repository"
+    assert selected["config"]["integration_target_ref"] == "refs/heads/main"
+    assert selected["config"]["local_target_integration"] is False
+    assert selected["config"]["review"] == {"required": True, "allowed_profiles": ["reviewer"]}
+    assert context["task_id"] == native.task
+    view = context["context"]
+    assert (view["phase"], view["actor"], view["run_id"]) == ("builder", "builder", run_id)
+    assert view["review"]["state"] == "not_recorded" and view["artifact"] is None
+    assert logical_state(filename) == committed
+    assert native.policy.read_bytes() == policy_bytes
+    with capsys.disabled():
+        print(f"\nPinned first use: {revision}; {native.board}/{native.task}, "
+              "policy valid, builder phase, observation only; records and policy unchanged.")
 
 
 @pytest.mark.parametrize("stage", ["builder", "reviewer", "returned_builder", "completed"])
