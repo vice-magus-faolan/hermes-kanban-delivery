@@ -56,19 +56,21 @@ def installed(tmp_path_factory):
     admitted = Path("/opt/fixture/home")
     source = admitted / "plugins" / "kanban-delivery"
     pinned_install = os.environ.get("DELIVERY_EXPECTED_HERMES") == FIRST_USE_TARGET
+    plugin = home / "plugins" / "kanban-delivery"
+    # Do not carry Git internals or bytecode generated during online admission
+    # into the offline process. The pin's native provenance record is separate.
+    ignore = shutil.ignore_patterns(".git", "__pycache__") if pinned_install else None
+    shutil.copytree(source, plugin, ignore=ignore)
     # A stale image must not test new code using an earlier admission result.
     expected = {"plugin.yaml", "__init__.py", *(str(p.relative_to(ROOT)) for p in (ROOT / "delivery").glob("*.py"))}
-    actual = {str(p.relative_to(source)) for p in source.rglob("*") if p.is_file()}
-    if pinned_install:
-        actual = {name for name in actual if not name.startswith(".git/")}
+    actual = {str(p.relative_to(plugin)) for p in plugin.rglob("*") if p.is_file()}
     assert actual == expected
     for filename in expected:
-        assert (source / filename).read_bytes() == (ROOT / filename).read_bytes(), filename
+        assert (plugin / filename).read_bytes() == (ROOT / filename).read_bytes(), filename
     previous = dict(os.environ)
     try:
         os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
         shutil.copyfile(admitted / "config.yaml", home / "config.yaml")
-        shutil.copytree(source, home / "plugins" / "kanban-delivery")
         if pinned_install:
             # Carry the fresh install's provenance into the offline container.
             record = source.parent / ".install-metadata.json"
