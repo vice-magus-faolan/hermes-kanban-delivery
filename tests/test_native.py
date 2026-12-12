@@ -347,8 +347,9 @@ def test_policy_file_failure_preserves_context(native, diagnostic):
     mode = native.policy.stat().st_mode
     unreadable = diagnostic == "policy_unreadable"
     if not unreadable:
-        depth = sys.getrecursionlimit() + 1
-        # Keep the policy valid JSON and below the byte cap; only nesting is excessive.
+        # The accelerated JSON decoder can exceed Python's recursion limit.
+        # Use much deeper, balanced JSON while staying below the file size cap.
+        depth = 250_000
         nested_value = b"[" * depth + b'"PRIVATE_NESTED_CANARY"' + b"]" * depth
         payload = payload[:-1] + b', "nested": ' + nested_value + b"}"
         assert len(payload) < 1024 * 1024
