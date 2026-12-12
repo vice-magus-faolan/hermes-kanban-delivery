@@ -574,6 +574,166 @@ def test_unavailable_store_does_not_guess_or_repair(native, kind):
     assert file_bytes(native.home) == before
 
 
+@pytest.mark.parametrize("table,column", [
+    ("tasks", "branch_name"), ("task_runs", "metadata"), ("task_events", "payload"),
+])
+def test_unsupported_required_column_is_distinct(native, table, column):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    # Keep a real native store; vary only one required column's name.
+    native.conn.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO private_renamed_column")
+    native.conn.commit()
+    native.conn.close()
+    paths, before = set(native.home.rglob("*")), file_bytes(native.home)
+    attempted = []
+    token = AUDIT.set(attempted)
+    try:
+        result = native.query()
+    finally:
+        AUDIT.reset(token)
+    assert attempted == []
+    assert set(native.home.rglob("*")) == paths and file_bytes(native.home) == before
+    assert result == {"ok": False, "error": "store_schema_unsupported"}
+    cli_result = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
+    assert cli_result.returncode == 1, cli_result.stdout + cli_result.stderr
+    assert json.loads(cli_result.stdout) == result
+
+
+@pytest.mark.parametrize("table", ["tasks", "task_runs", "task_events"])
+def test_missing_required_table_is_unsupported(native, table):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    native.conn.execute(f"ALTER TABLE {table} RENAME TO private_unrelated_table")
+    native.conn.commit()
+    native.conn.close()
+    before = file_bytes(native.home)
+    assert native.query() == {"ok": False, "error": "store_schema_unsupported"}
+    assert file_bytes(native.home) == before
+
+
+@pytest.mark.parametrize("column,compatible", [("TASK_ID", True), ("tas\u212a_id", False)])
+def test_required_columns_follow_sqlite_ascii_case_rules(native, monkeypatch, column, compatible):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    pin(native, monkeypatch, "builder")
+    expected_context = native.query()
+    expected_policy = native.query("delivery_policy_check")
+    assert expected_context["ok"] and expected_context["context"]["run_id"] == native.run
+    assert expected_policy["ok"] and expected_policy["policy"]["state"] == "valid"
+    # task_id is filtered, not projected: ASCII case changes remain readable.
+    # The Kelvin sign folds to ASCII k in Python, but is distinct in SQLite.
+    native.conn.execute(f'ALTER TABLE task_runs RENAME COLUMN task_id TO "{column}"')
+    native.conn.commit()
+    native.conn.close()
+    paths, before = set(native.home.rglob("*")), file_bytes(native.home)
+    attempted = []
+    token = AUDIT.set(attempted)
+    try:
+        result = native.query()
+        policy = native.query("delivery_policy_check")
+    finally:
+        AUDIT.reset(token)
+    assert attempted == []
+    assert set(native.home.rglob("*")) == paths and file_bytes(native.home) == before
+    if compatible:
+        assert result == expected_context
+        assert policy == expected_policy
+    else:
+        assert result == policy == {"ok": False, "error": "store_schema_unsupported"}
+    cli_result = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
+    assert cli_result.returncode == (0 if compatible else 1), cli_result.stdout + cli_result.stderr
+    assert json.loads(cli_result.stdout) == result
+
+
+@pytest.mark.parametrize("table,columns", [
+    ("tasks", ("id", "status", "assignee", "current_run_id", "workspace_kind", "workspace_path", "branch_name")),
+    ("task_runs", ("id", "task_id", "profile", "status", "outcome", "started_at", "ended_at", "metadata")),
+    ("task_events", ("id", "task_id", "run_id", "kind", "payload")),
+])
+@pytest.mark.parametrize("stage", ["builder", "completed"])
+def test_projected_column_case_preserves_public_output(native, monkeypatch, table, columns, stage):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    if stage == "completed":
+        native.handoff()
+        native.claim(review=True)
+        native.complete()
+    expected = native.query()
+    assert expected["ok"] and expected["context"]["phase"] == stage
+    assert expected["context"]["run_id"] == native.run
+    assert expected["context"]["review"]["state"] == ("recorded" if stage == "completed" else "not_recorded")
+    expected_results = [expected]
+    if stage == "builder":
+        with monkeypatch.context() as pinned:
+            pin(native, pinned, "builder")
+            assert native.query() == expected
+            policy = native.query("delivery_policy_check")
+            assert policy["ok"] and policy["policy"]["state"] == "valid"
+            expected_results.extend([expected, policy])
+    # Unlike the filtered TASK_ID contrast, these include every returned column.
+    # Rename only after the real producer has finished its lifecycle writes.
+    for column in columns:
+        native.conn.execute(f'ALTER TABLE {table} RENAME COLUMN {column} TO "{column.upper()}"')
+    native.conn.commit()
+    native.conn.close()
+    paths, before = set(native.home.rglob("*")), file_bytes(native.home)
+    attempted = []
+    token = AUDIT.set(attempted)
+    try:
+        results = [native.query()]
+        if stage == "builder":
+            with monkeypatch.context() as pinned:
+                pin(native, pinned, "builder")
+                results.extend([native.query(), native.query("delivery_policy_check")])
+    finally:
+        AUDIT.reset(token)
+    assert attempted == []
+    assert set(native.home.rglob("*")) == paths and file_bytes(native.home) == before
+    assert results == expected_results
+    assert native.public_cli() == expected
+
+
+def test_compatible_schema_is_not_a_release_fingerprint(native):
+    native.claim()
+    native.conn.execute("CREATE TABLE unrelated_extension (private_value TEXT)")
+    native.conn.execute("ALTER TABLE task_runs ADD COLUMN unrelated_extension TEXT")
+    native.conn.execute("ALTER TABLE tasks RENAME COLUMN title TO unused_title")
+    native.conn.execute("PRAGMA user_version=123")
+    native.conn.commit()
+    result = native.query()
+    assert result["ok"] and result["context"]["phase"] == "builder", result
+
+
+def test_policy_schema_requirements_follow_actual_reads(native, monkeypatch):
+    native.claim()
+    native.conn.execute("ALTER TABLE task_events RENAME TO private_unrelated_table")
+    native.conn.execute("ALTER TABLE task_runs RENAME COLUMN metadata TO unused_metadata")
+    native.conn.execute("ALTER TABLE task_runs RENAME COLUMN started_at TO unused_started_at")
+    native.conn.commit()
+    # Unpinned policy reads do not need even an existing board database.
+    assert native.query("delivery_policy_check", board="missing")["ok"]
+    assert not (native.home / "kanban" / "boards" / "missing").exists()
+    assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
+    pin(native, monkeypatch, "builder")
+    assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
+    assert native.query() == {"ok": False, "error": "store_schema_unsupported"}
+    # Pinned policy still validates the columns used for worker identity.
+    native.conn.execute("ALTER TABLE task_runs RENAME COLUMN profile TO unused_profile")
+    native.conn.commit()
+    assert native.query("delivery_policy_check") == {"ok": False, "error": "store_schema_unsupported"}
+
+
+def test_locked_store_is_unavailable_not_unsupported(native):
+    assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    native.claim()
+    native.conn.execute("BEGIN EXCLUSIVE")
+    try:
+        assert native.query() == {"ok": False, "error": "native_store_unavailable"}
+    finally:
+        native.conn.rollback()
+    assert native.query()["context"]["phase"] == "builder"
+
+
 def test_live_wal_reads_committed_wal_only_state(native):
     assert native.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert native.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0

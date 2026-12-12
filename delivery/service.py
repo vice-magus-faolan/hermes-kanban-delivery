@@ -70,6 +70,7 @@ def read_policy(home: Path, board: str) -> dict:
 
 def read_context(filename: Path, task_id: str, run_id: int | None, selected_policy: dict) -> dict:
     with store.snapshot(filename) as conn:
+        store.check_schema(conn, store.CONTEXT_SCHEMA)
         store.worker_check(conn, task_id, run_id)
         task = store.task_row(conn, task_id)
         try:
