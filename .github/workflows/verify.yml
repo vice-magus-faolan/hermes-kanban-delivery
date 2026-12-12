@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hermes: [v0.22.2, v0.22.5, v0.23.1, v0.23.3]
+        hermes: [v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6]
     env:
       DELIVERY_TEST_IMAGE: hermes-kanban-delivery:${{ matrix.hermes }}
       DELIVERY_EXPECTED_HERMES: ${{ matrix.hermes }}
