@@ -60,12 +60,14 @@ class Queries:
 
 def read_policy(home: Path, board: str) -> dict:
     filename = home / "kanban" / "delivery-policy.json"
-    if filename.resolve() != filename:
-        raise QueryError("policy_path_fence")
     try:
-        return policy.load(home, board)
+        if filename.resolve() == filename:
+            return policy.load(filename, board)
+    except OSError:
+        return {"state": "invalid", "diagnostics": ["policy_unreadable"]}
     except QueryError as exc:
         return {"state": "invalid", "diagnostics": [str(exc)]}
+    raise QueryError("policy_path_fence")
 
 
 def read_context(filename: Path, task_id: str, run_id: int | None, selected_policy: dict) -> dict:

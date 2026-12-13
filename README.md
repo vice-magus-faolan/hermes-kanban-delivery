@@ -146,10 +146,17 @@ JSON replies distinguish request success (`ok`) from policy validity and evidenc
 completeness. Policy states are `valid`, `missing`, `unconfigured`, `invalid` and
 `not_applicable`. Only the selected board's v2 policy is validated. Applicable
 Git invariants include explicit local/SSH source, full target ref, board-local
-reviewer authorization and boolean local-target integration. Missing optional
-integration/effect settings remain unknown; PR-only `false` is preserved. Commands
-and free-form policy prose are not returned. No defaults or board registrations
-are saved.
+reviewer authorization and boolean local-target integration. An SSH host or user
+starting with `-` is rejected as `ssh_invalid`; hyphens inside either field are
+allowed. Missing optional integration/effect settings remain unknown; PR-only
+`false` is preserved. Commands and free-form policy prose are not returned. No
+defaults or board registrations are saved.
+
+Both queries report an unreadable file as `policy_unreadable` and JSON nested too
+deeply to parse as `policy_nesting_limit`. In either case the policy is `invalid`,
+but the context query still reports accessible native task information. Check the
+file's read permissions or reduce the JSON nesting, respectively. Native store
+failures and access fences remain separate query errors.
 
 Context reports native builder, reviewer, returned-builder, awaiting-reviewer or
 completed phase, actor/run, declared source, next assigned owner and available

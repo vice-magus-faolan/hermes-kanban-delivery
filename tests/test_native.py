@@ -279,10 +279,16 @@ def test_pending_and_returned_owner(native):
 
 @pytest.mark.parametrize("transport", ["local", "ssh"])
 def test_policy_source_and_pr_only(native, transport):
-    native.write_policy(git_policy(transport))
+    declared = git_policy(transport)
+    if transport == "ssh":
+        declared["ssh"].update(host="build-host.example.invalid", user="build-user")
+    native.write_policy(declared)
     result = native.query("delivery_policy_check")
     config = result["policy"]["config"]
     assert config["transport"] == transport
+    if transport == "ssh":
+        assert config["ssh"] == declared["ssh"]
+        assert native.query()["policy"] == result["policy"]
     assert config["local_target_integration"] is False
     assert config["review"]["allowed_profiles"] == ["reviewer"]
     assert "verify_command" not in config
@@ -296,19 +302,29 @@ def test_policy_states(native, config, state):
     assert native.query("delivery_policy_check")["policy"]["state"] == state
 
 
-@pytest.mark.parametrize("change", [
-    {"integration_target_ref": "main"}, {"integration_target_ref": "refs/heads/../main"},
-    {"review": {"required": True, "allowed_profiles": []}},
-    {"review": {"required": False, "allowed_profiles": ["reviewer"]}},
-    {"review": {"required": True, "allowed_profiles": ["reviewer", "reviewer"]}},
-    {"local_target_integration": "false"}, {"repository": "relative"},
-    {"transport": "ssh", "ssh": {"host": "example.invalid", "user": "synthetic", "port": 0}},
+@pytest.mark.parametrize("change,diagnostic", [
+    ({"integration_target_ref": "main"}, "integration_target_ref_invalid"),
+    ({"integration_target_ref": "refs/heads/../main"}, "integration_target_ref_invalid"),
+    ({"review": {"required": True, "allowed_profiles": []}}, "review_policy_invalid"),
+    ({"review": {"required": False, "allowed_profiles": ["reviewer"]}}, "review_policy_invalid"),
+    ({"review": {"required": True, "allowed_profiles": ["reviewer", "reviewer"]}}, "review_policy_invalid"),
+    ({"local_target_integration": "false"}, "local_target_integration_invalid"),
+    ({"repository": "relative"}, "source_policy_invalid"),
+    pytest.param({"transport": "ssh", "ssh": {"host": "example.invalid", "user": "synthetic", "port": 0}},
+                 "ssh_invalid", id="ssh-port"),
+    pytest.param({"transport": "ssh", "ssh": {"host": "-example.invalid", "user": "synthetic", "port": 2222}},
+                 "ssh_invalid", id="ssh-leading-dash-host"),
+    pytest.param({"transport": "ssh", "ssh": {"host": "example.invalid", "user": "-synthetic", "port": 2222}},
+                 "ssh_invalid", id="ssh-leading-dash-user"),
 ])
-def test_policy_invariants(native, change):
+def test_policy_invariants(native, change, diagnostic):
     config = git_policy()
     config.update(change)
     native.write_policy(config)
-    assert native.query("delivery_policy_check")["policy"]["state"] == "invalid"
+    for name in ("delivery_policy_check", "delivery_context"):
+        result = native.query(name)
+        assert result["ok"] is True, result
+        assert result["policy"] == {"state": "invalid", "diagnostics": [diagnostic]}
 
 
 def test_missing_malformed_and_unselected_policy(native):
@@ -320,6 +336,52 @@ def test_missing_malformed_and_unselected_policy(native):
     assert native.query("delivery_policy_check")["policy"]["state"] == "invalid"
     native.policy.write_text(json.dumps({"policy_version": 2, "boards": {"foreign": "PRIVATE_FOREIGN_CANARY"}}))
     assert native.query("delivery_policy_check")["policy"]["state"] == "unconfigured"
+
+
+@pytest.mark.parametrize("diagnostic", ["policy_unreadable", "policy_nesting_limit"])
+def test_policy_file_failure_preserves_context(native, diagnostic):
+    assert os.getuid() != 0
+    run_id = native.claim()
+    native.conn.close()
+    payload = native.policy.read_bytes()
+    mode = native.policy.stat().st_mode
+    unreadable = diagnostic == "policy_unreadable"
+    if not unreadable:
+        # The accelerated JSON decoder can exceed Python's recursion limit.
+        # Use much deeper, balanced JSON while staying below the file size cap.
+        depth = 250_000
+        nested_value = b"[" * depth + b'"PRIVATE_NESTED_CANARY"' + b"]" * depth
+        payload = payload[:-1] + b', "nested": ' + nested_value + b"}"
+        assert len(payload) < 1024 * 1024
+        native.policy.write_bytes(payload)
+
+    attempted = []
+    try:
+        if unreadable:
+            native.policy.chmod(0)
+            with pytest.raises(PermissionError):
+                native.policy.read_bytes()
+        token = AUDIT.set(attempted)
+        try:
+            policy = native.query("delivery_policy_check")
+            context = native.query()
+        finally:
+            AUDIT.reset(token)
+    finally:
+        if unreadable:
+            native.policy.chmod(mode)
+
+    assert attempted == []
+    assert native.policy.read_bytes() == payload
+    for result in (policy, context):
+        assert result["ok"] is True and result["board"] == native.board, result
+        assert result["policy"] == {"state": "invalid", "diagnostics": [diagnostic]}
+        assert result["authority"] == "observation_only" and result["effect_clearance"] == "not_established"
+        assert str(native.policy) not in json.dumps(result)
+    assert context["task_id"] == native.task
+    view = context["context"]
+    assert (view["phase"], view["actor"], view["run_id"]) == ("builder", "builder", run_id)
+    assert view["source"]["repository"] is None
 
 
 @pytest.mark.parametrize("reviewer,metadata,diagnostic", [

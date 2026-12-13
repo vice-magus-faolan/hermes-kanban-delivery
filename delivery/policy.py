@@ -41,7 +41,8 @@ def ssh_config(value: object) -> dict:
     if not isinstance(value, dict):
         raise QueryError("ssh_invalid")
     host, user, port = text(value.get("host"), 253), text(value.get("user"), 64), value.get("port", 22)
-    if not host or not user or any(c.isspace() for c in host + user):
+    if (not host or not user or host.startswith("-") or user.startswith("-")
+            or any(c.isspace() for c in host + user)):
         raise QueryError("ssh_invalid")
     if type(port) is not int or not 1 <= port <= 65535:
         raise QueryError("ssh_invalid")
@@ -77,8 +78,7 @@ def effect_view(config: dict, defaults: object) -> dict:
     return result
 
 
-def load(home: Path, board: str) -> dict:
-    filename = home / "kanban" / "delivery-policy.json"
+def load(filename: Path, board: str) -> dict:
     try:
         # Nonblocking open lets us reject a FIFO without waiting for a writer.
         descriptor = os.open(filename, os.O_RDONLY | os.O_NONBLOCK)
@@ -95,6 +95,8 @@ def load(home: Path, board: str) -> dict:
         raise QueryError("policy_size_limit")
     try:
         policy = json.loads(raw)
+    except RecursionError:
+        raise QueryError("policy_nesting_limit") from None
     except (ValueError, UnicodeError):
         raise QueryError("policy_malformed") from None
     if not isinstance(policy, dict) or type(policy.get("policy_version")) is not int or policy["policy_version"] != 2:
