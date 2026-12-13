@@ -2,6 +2,7 @@
 """Real stock producers and registered public query ingress, not canned snapshots."""
 from __future__ import annotations
 
+import argparse
 import contextvars
 from contextlib import closing
 import json
@@ -22,9 +23,15 @@ FIRST_USE_TARGET = "v0.23.6"
 SHA = "a" * 40
 OTHER = "b" * 40
 AUDIT = contextvars.ContextVar("query_audit", default=None)
+VALIDATION_READS = contextvars.ContextVar("validation_reads", default=None)
 
 
 def audit(event, args):
+    reads = VALIDATION_READS.get()
+    if reads is not None:
+        policy_file, observed = reads
+        if event == "sqlite3.connect" or event == "open" and args[0] == policy_file:
+            observed.append(event)
     attempted = AUDIT.get()
     if attempted is None:
         return
@@ -336,6 +343,254 @@ def test_missing_malformed_and_unselected_policy(native):
     assert native.query("delivery_policy_check")["policy"]["state"] == "invalid"
     native.policy.write_text(json.dumps({"policy_version": 2, "boards": {"foreign": "PRIVATE_FOREIGN_CANARY"}}))
     assert native.query("delivery_policy_check")["policy"]["state"] == "unconfigured"
+
+
+@pytest.fixture
+def validation_file(installed, tmp_path, monkeypatch):
+    home = tmp_path / "operator"
+    shutil.copytree(installed, home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    folder = home / "kanban"
+    folder.mkdir(exist_ok=True)
+    return folder / "delivery-policy.json"
+
+
+def mixed_policy():
+    return {"policy_version": 2,
+            "boards": {"project": git_policy(), "remote-build": git_policy("ssh"),
+                       "inbox": {"mode": "none"}, "future-board": {"mode": "unconfigured"}},
+            "defaults": {"deployment": "PRIVATE_FREE_FORM_CANARY",
+                         "review": {"required": True, "allowed_profiles": ["default-reviewer"]}},
+            "local_source_roots": ["/PRIVATE_EXTENSION_CANARY"]}
+
+
+def whole_policy_reply(status, *global_flags):
+    completed = cli(*global_flags, "delivery", "policy-validate", check=False)
+    assert completed.returncode == status, completed.stdout + completed.stderr
+    assert len(completed.stdout.encode("utf-8")) <= 32768
+    output = completed.stdout + completed.stderr
+    assert not any(value in output for value in ("PRIVATE_", "/synthetic/", "refs/heads/",
+                                                  "example.invalid", "default-reviewer",
+                                                  "delivery-policy.json", "Traceback"))
+    reply = json.loads(completed.stdout)
+    assert reply["ok"] is (status == 0)
+    assert reply["authority"] == "observation_only" and reply["effect_clearance"] == "not_established"
+    return reply
+
+
+def test_policy_validate_complete_mixed_policy_without_board_store(validation_file):
+    raw = json.dumps(mixed_policy()).encode()
+    validation_file.write_bytes(raw)
+    assert set(validation_file.parent.iterdir()) == {validation_file}
+    assert whole_policy_reply(0) == {"ok": True, "schema_version": 1, "state": "valid",
+                                     "authority": "observation_only", "effect_clearance": "not_established",
+                                     "boards_checked": 4, "diagnostics": [], "omitted_diagnostics": 0}
+    assert set(validation_file.parent.iterdir()) == {validation_file}
+    assert validation_file.read_bytes() == raw
+    assert not (validation_file.parent.parent / "kanban.db").exists()
+
+
+def test_policy_validate_rejects_bad_siblings_without_breaking_selected_queries(native):
+    run = native.claim()
+    native.conn.close()
+    doc = mixed_policy()
+    doc["boards"]["remote-build"]["ssh"]["port"] = "2222"
+    doc["boards"]["missing-review"] = git_policy()
+    del doc["boards"]["missing-review"]["review"]
+    doc["boards"]["\nPRIVATE_BAD_BOARD_CANARY"] = {"mode": "none"}
+    doc["boards"]["bad-ref"] = dict(git_policy(), integration_target_ref="PRIVATE_REF_CANARY")
+    raw = json.dumps(doc).encode()
+    native.policy.write_bytes(raw)
+    reply = whole_policy_reply(1)
+    assert reply["state"] == "invalid" and reply["boards_checked"] == 7
+    assert reply["diagnostics"] == [
+        {"location": "boards[2]", "board": "remote-build", "code": "ssh_invalid"},
+        {"location": "boards[5]", "board": "missing-review", "code": "review_policy_invalid"},
+        {"location": "boards[6]", "code": "board_key_invalid"},
+        {"location": "boards[7]", "board": "bad-ref", "code": "integration_target_ref_invalid"},
+    ]
+    assert reply["omitted_diagnostics"] == 0
+    selected = json.loads(cli("delivery", "policy-check", "--board", native.board).stdout)
+    context = native.public_cli()
+    assert selected == native.query("delivery_policy_check") and context == native.query()
+    assert selected["policy"] == context["policy"] and selected["policy"]["state"] == "valid"
+    assert context["task_id"] == native.task and context["context"]["run_id"] == run
+    assert context["context"]["phase"] == "builder" and native.policy.read_bytes() == raw
+
+
+def test_policy_validate_rejects_ambiguous_board_without_changing_legacy_selection(native):
+    native.claim()
+    native.conn.close()
+    # Spell the second key differently on disk; both decode to the same slug.
+    raw = br'{"policy_version":2,"boards":{"project":{},"\u0070roject":{"mode":"none"}}}'
+    native.policy.write_bytes(raw)
+    reply = whole_policy_reply(1)
+    assert reply["state"] == "invalid" and reply["boards_checked"] is None
+    assert reply["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
+    selected = json.loads(cli("delivery", "policy-check", "--board", native.board).stdout)
+    assert selected["policy"] == native.public_cli()["policy"]
+    assert selected["policy"]["state"] == "not_applicable"
+
+
+@pytest.mark.parametrize("raw,code,location", [
+    (None, "policy_missing", "document"),
+    (b'{"PRIVATE_BAD_JSON_CANARY":', "policy_malformed", "document"),
+    (b'[]', "policy_version_invalid", "document"),
+    (b'{"boards":{}}', "policy_version_invalid", "document"),
+    (b'{"policy_version":2.0,"boards":{}}', "policy_version_invalid", "document"),
+    (b'{"policy_version":2}', "policy_boards_invalid", "boards"),
+    (b'{"policy_version":2,"boards":[]}', "policy_boards_invalid", "boards"),
+    (b'{"policy_version":2,"boards":{},"extra":NaN}', "policy_malformed", "document"),
+])
+def test_policy_validate_document_failure(validation_file, raw, code, location):
+    if raw is not None:
+        validation_file.write_bytes(raw)
+    reply = whole_policy_reply(1)
+    assert reply["state"] == ("missing" if raw is None else "invalid")
+    assert reply["diagnostics"] == [{"location": location, "code": code}]
+    assert reply["boards_checked"] is None and reply["omitted_diagnostics"] == 0
+    assert (validation_file.read_bytes() if validation_file.exists() else None) == raw
+
+
+@pytest.mark.parametrize("kind,code", [("fifo", "policy_not_regular"), ("directory", "policy_not_regular"),
+                                       ("unreadable", "policy_unreadable"), ("link", "policy_path_fence"),
+                                       ("nesting", "policy_nesting_limit")])
+def test_policy_validate_file_fences_and_failures(validation_file, kind, code):
+    if kind == "fifo":
+        os.mkfifo(validation_file)
+    elif kind == "directory":
+        validation_file.mkdir()
+    elif kind == "unreadable":
+        validation_file.write_text(json.dumps(mixed_policy()))
+        validation_file.chmod(0)
+    elif kind == "link":
+        target = validation_file.with_name("PRIVATE_POLICY_LINK_CANARY")
+        target.write_text(json.dumps(mixed_policy()))
+        validation_file.symlink_to(target)
+    else:
+        # As with the selected path, exercise the accelerated JSON decoder's real limit.
+        validation_file.write_bytes(b"[" * 250_000 + b"]" * 250_000)
+    mode = validation_file.lstat().st_mode
+    try:
+        reply = whole_policy_reply(1)
+        assert reply["state"] == ("refused" if kind == "link" else "invalid")
+        assert reply["diagnostics"] == [{"location": "document", "code": code}]
+        assert reply["boards_checked"] is None
+        assert validation_file.lstat().st_mode == mode
+    finally:
+        if kind == "unreadable":
+            validation_file.chmod(0o600)
+
+
+@pytest.mark.parametrize("size", [1048576, 1048577])
+def test_policy_validate_file_byte_limit(validation_file, size):
+    raw = json.dumps(dict(mixed_policy(), padding="é"), ensure_ascii=False).encode()
+    raw += b" " * (size - len(raw))
+    validation_file.write_bytes(raw)
+    reply = whole_policy_reply(0 if size == 1048576 else 1)
+    assert reply["diagnostics"] == ([] if size == 1048576 else
+                                    [{"location": "document", "code": "policy_size_limit"}])
+
+
+def test_policy_validate_caps_diagnostics_without_hiding_failure_totals(validation_file):
+    keys = [f"{i:03}" + "a" * 125 for i in range(129)]
+    boards = dict.fromkeys(keys, {"mode": "git", "repository": "/PRIVATE_REPO_CANARY"})
+    boards["valid-after-cap"] = {"mode": "none"}
+    validation_file.write_text(json.dumps({"policy_version": 2, "boards": boards}))
+    reply = whole_policy_reply(1)
+    assert reply["boards_checked"] == 130 and reply["omitted_diagnostics"] == 1
+    assert reply["diagnostics"] == [{"location": f"boards[{i}]", "board": key,
+                                     "code": "source_policy_invalid"}
+                                    for i, key in enumerate(keys[:128], 1)]
+
+
+def registered_policy_validation(native, capsys):
+    """Audit only the real registered adapter, not native CLI startup bookkeeping."""
+    command = native.manager._cli_commands["delivery"]
+    parser = argparse.ArgumentParser()
+    command["setup_fn"](parser)
+    args = parser.parse_args(["policy-validate"])
+    observed, attempted = [], []
+    reads = VALIDATION_READS.set((str(native.policy), observed))
+    effects = AUDIT.set(attempted)
+    status = 0
+    try:
+        command["handler_fn"](args)
+    except SystemExit as exc:
+        status = exc.code
+    finally:
+        AUDIT.reset(effects)
+        VALIDATION_READS.reset(reads)
+    assert attempted == []
+    out, err = capsys.readouterr()
+    assert "PRIVATE_" not in out + err
+    return status, json.loads(out), observed
+
+
+def test_policy_validate_reads_once_without_store_or_effects(native, capsys):
+    native.policy.write_text(json.dumps(mixed_policy()))
+    status, reply, observed = registered_policy_validation(native, capsys)
+    assert status == 0 and reply["state"] == "valid" and observed == ["open"]
+
+
+@pytest.mark.parametrize("scope,code", [
+    ("allowlist", "profile_board_fence"), ("empty", "profile_board_fence"),
+    ("malformed", "profile_board_fence"), ("null", "profile_board_fence"),
+    ("worker", "worker_policy_fence"), ("incomplete", "worker_policy_fence"),
+    ("claim-only", "worker_policy_fence"), ("delegated", "worker_policy_fence"),
+    ("foreign-root", "store_fence"),
+])
+def test_policy_validate_refuses_before_policy_read(native, monkeypatch, tmp_path, capsys, scope, code):
+    import hermes_yaml as yaml
+
+    native.policy.write_text(json.dumps(mixed_policy()))
+    allowlists = {"allowlist": [native.board], "empty": [], "malformed": "PRIVATE_ALLOWLIST_CANARY", "null": None}
+    if scope in allowlists:
+        config_path = native.home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        entry = config["plugins"].setdefault("entries", {}).setdefault("kanban-delivery", {})
+        entry["settings"] = {"allowed_boards": allowlists[scope]}
+        config_path.write_text(yaml.safe_dump(config))
+    elif scope == "worker":
+        native.claim()
+        pin(native, monkeypatch, "builder")
+    elif scope == "incomplete":
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "")
+    elif scope == "claim-only":
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "PRIVATE_CLAIM_CANARY")
+    elif scope == "delegated":
+        monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "PRIVATE_ROOT_CANARY"))
+    reply = whole_policy_reply(1)
+    assert reply["state"] == "refused" and reply["boards_checked"] is None
+    assert reply["diagnostics"] == [{"location": "access", "code": code}]
+    status, audited, observed = registered_policy_validation(native, capsys)
+    assert status == 1 and audited == reply and observed == []
+
+
+def test_policy_validate_rechecks_the_bound_profile(native, tmp_path, capsys):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(tmp_path / "another-profile")
+    try:
+        status, reply, observed = registered_policy_validation(native, capsys)
+    finally:
+        reset_hermes_home_override(token)
+    assert status == 1 and reply["state"] == "refused" and observed == []
+    assert reply["diagnostics"] == [{"location": "access", "code": "profile_fence"}]
+
+
+def test_policy_validate_has_no_runtime_selector(validation_file):
+    validation_file.write_text(json.dumps(mixed_policy()))
+    for flag, value in [("--board", "default"), ("--policy", "/another-policy")]:
+        completed = cli("delivery", "policy-validate", flag, value, check=False)
+        assert completed.returncode == 2 and not completed.stdout
+        assert "unrecognized arguments" in completed.stderr
+    reply = whole_policy_reply(1, "--profile", "default")
+    assert reply["state"] == "refused" and reply["boards_checked"] is None
+    assert reply["diagnostics"] == [{"location": "access", "code": "profile_fence"}]
 
 
 @pytest.mark.parametrize("diagnostic", ["policy_unreadable", "policy_nesting_limit"])

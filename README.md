@@ -71,8 +71,10 @@ installation and queries. The CLI requires normal in-process plugin loading (the
 stock default); Hermes plugin-host isolation does not expose plugin CLI commands.
 Do not relax a profile's isolation to make the commands appear.
 
-For a new installation, choose a trusted full commit SHA. This example pins a
-delivered revision. Review the source before enabling it:
+For a new installation, choose a trusted full commit SHA. This example pins an
+older delivered revision for the two selected-board queries. To use
+`policy-validate`, choose a trusted revision that includes that command. Review
+the source before enabling it:
 
 ```sh
 hermes plugins install vice-magus-faolan/hermes-kanban-delivery \
@@ -140,11 +142,72 @@ board is configured. A verified worker may omit its own board/task; cross-board
 or cross-task requests, incomplete pins and stale/foreign actor pins are refused.
 Identifiers are literal, never trimmed, normalized or repaired.
 
+### Validate the shared policy before using it
+
+From the active, unrestricted operator profile, run:
+
+```sh
+hermes delivery policy-validate
+```
+
+This checks the actual `kanban/delivery-policy.json` under the canonical shared
+Hermes root. No board database is needed, even for Git boards. There are no
+board, policy-file or profile overrides; explicit Hermes `--profile` selection,
+worker contexts (including incomplete pins), restricted profiles, and any
+configured `allowed_boards` setting, even an empty or malformed one, are
+refused. It does not validate a permitted subset and call that a whole-file pass.
+
+The check requires an explicit integer `policy_version: 2`, a `boards` object
+and literal board slugs. It checks every entry with the same board rules as the
+selected queries: `git` with local or SSH transport, a literal absolute
+repository path, a full target ref, explicit board-local `review`, and boolean
+`local_target_integration` if present (`false` supports PR-only delivery).
+SSH ports must be integers, not numeric strings. `none` and `unconfigured` are
+valid entries but do not make a board ready to deliver. Optional defaults,
+operational metadata and free-form restrictions are accepted as extension data,
+not interpreted or emitted. Unlike a policy initializer, this command does not
+fill in missing fields or coerce values. Duplicate JSON keys are refused;
+neither selected-board query changes its existing parsing or scope.
+
+For a check, exit `0` means the complete document passed; exit `1` means it was
+missing, invalid, refused or unavailable. The CLI handles invalid command-line
+syntax separately (exit `2`). A check emits one JSON reply. A valid document has
+`ok: true`, `state: "valid"`, a `boards_checked` count and no diagnostics. An
+invalid document returns safe codes and locations, for example:
+
+```json
+{
+  "authority": "observation_only",
+  "boards_checked": 4,
+  "diagnostics": [
+    {"board": "remote-build", "code": "ssh_invalid", "location": "boards[2]"},
+    {"code": "board_key_invalid", "location": "boards[4]"}
+  ],
+  "effect_clearance": "not_established",
+  "ok": false,
+  "omitted_diagnostics": 0,
+  "schema_version": 1,
+  "state": "invalid"
+}
+```
+
+`boards[2]` means the second entry in file order. A valid slug can identify its
+entry; an invalid key is never echoed. The first failure per invalid entry is
+reported, up to 128 entries; more failures increase `omitted_diagnostics` and
+the check still fails. A file or envelope failure (such as `policy_duplicate_key`)
+or an access refusal leaves `boards_checked` as `null`. The check uses the same
+1 MiB regular-file limit and 32 KiB reply bound as the queries. It does not write
+the policy, open a board database, run Git/SSH or commands, or use the network.
+Native CLI startup may still write its own logs or bootstrap files. No result
+grants delivery, reviewer or effect authority. If a sibling is broken, use
+`policy-check` or `context` for an otherwise valid individual board.
+
 ## Results and boundaries
 
-JSON replies distinguish request success (`ok`) from policy validity and evidence
-completeness. Policy states are `valid`, `missing`, `unconfigured`, `invalid` and
-`not_applicable`. Only the selected board's v2 policy is validated. Applicable
+The two selected-board query replies distinguish request success (`ok`) from
+policy validity and evidence completeness. Their policy states are `valid`,
+`missing`, `unconfigured`, `invalid` and `not_applicable`. Only the selected
+board's v2 policy is validated by those queries. Applicable
 Git invariants include explicit local/SSH source, full target ref, board-local
 reviewer authorization and boolean local-target integration. An SSH host or user
 starting with `-` is rejected as `ssh_invalid`; hyphens inside either field are

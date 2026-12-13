@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -10,6 +11,7 @@ from . import context, policy, store
 from .values import QueryError
 
 OPERATIONS = {"delivery_policy_check": {"board"}, "delivery_context": {"board", "task_id"}}
+_ABSENT = object()
 
 
 class Queries:
@@ -57,17 +59,44 @@ class Queries:
             return json.dumps(self.query(name, args), sort_keys=True, ensure_ascii=False)
         return handler
 
+    def validate_policy(self, *, profile_override: bool) -> dict:
+        try:
+            home = self.operator_home(profile_override)
+        except QueryError as exc:
+            return policy.validation_failure("refused", "access", str(exc))
+        except Exception:
+            return policy.validation_failure("unavailable", "access", "policy_validation_unavailable")
+        try:
+            return policy.validate(home)
+        except Exception:
+            return policy.validation_failure("unavailable", "document", "policy_validation_unavailable")
+
+    def operator_home(self, profile_override: bool) -> Path:
+        from agent.delegation_context import KANBAN_ENV_KEYS, is_dispatcher_owned_worker_context
+
+        pins = (*store.PINS, *KANBAN_ENV_KEYS, "HERMES_KANBAN_BOARD")
+        if (any(key in os.environ for key in pins) or os.environ.get("HERMES_SESSION_SOURCE") == "kanban"
+                or not is_dispatcher_owned_worker_context()):
+            raise QueryError("worker_policy_fence")
+        if profile_override:
+            raise QueryError("profile_fence")
+        home = store.shared_home(self.profile_home)
+        # Any explicit setting narrows or invalidates eligibility, including null.
+        if self.native_context.get_config("allowed_boards", _ABSENT) is not _ABSENT:
+            raise QueryError("profile_board_fence")
+        return home
+
 
 def read_policy(home: Path, board: str) -> dict:
-    filename = home / "kanban" / "delivery-policy.json"
     try:
-        if filename.resolve() == filename:
-            return policy.load(filename, board)
+        return policy.load(policy.policy_file(home), board)
     except OSError:
         return {"state": "invalid", "diagnostics": ["policy_unreadable"]}
     except QueryError as exc:
-        return {"state": "invalid", "diagnostics": [str(exc)]}
-    raise QueryError("policy_path_fence")
+        code = str(exc)
+        if code == "policy_path_fence":
+            raise
+        return {"state": "missing" if code == "policy_missing" else "invalid", "diagnostics": [code]}
 
 
 def read_context(filename: Path, task_id: str, run_id: int | None, selected_policy: dict) -> dict:
