@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -57,17 +58,87 @@ class Queries:
             return json.dumps(self.query(name, args), sort_keys=True, ensure_ascii=False)
         return handler
 
+    def validate_policy(self, *, profile_override: bool) -> dict:
+        try:
+            home = self.operator_home(profile_override)
+        except QueryError as exc:
+            return policy.validation_failure("refused", "access", str(exc))
+        except Exception:
+            return policy.validation_failure("unavailable", "access", "policy_validation_unavailable")
+        try:
+            return policy.validate(home)
+        except Exception:
+            return policy.validation_failure("unavailable", "document", "policy_validation_unavailable")
+
+    def operator_home(self, profile_override: bool) -> Path:
+        from agent.delegation_context import KANBAN_ENV_KEYS, is_dispatcher_owned_worker_context
+        from hermes_cli.managed_scope import get_managed_dir
+
+        pins = (*store.PINS, *KANBAN_ENV_KEYS, "HERMES_KANBAN_BOARD")
+        if (any(key in os.environ for key in pins) or os.environ.get("HERMES_SESSION_SOURCE") == "kanban"
+                or not is_dispatcher_owned_worker_context()):
+            raise QueryError("worker_policy_fence")
+        if profile_override:
+            raise QueryError("profile_fence")
+        home = store.shared_home(self.profile_home)
+        if os.environ.get("HERMES_CONFIG_BACKEND", "").strip().lower() not in ("", "file"):
+            raise QueryError("profile_config_fence")
+        # Native settings are keyed by the loaded instance, not its manifest name.
+        plugin_id = getattr(self.native_context, "plugin_id", None)
+        if not isinstance(plugin_id, str) or not plugin_id:
+            raise QueryError("profile_config_fence")
+        managed = get_managed_dir()
+        roots = (self.profile_home,) if managed is None else (self.profile_home, managed)
+        if any(board_setting_present(root / "config.yaml", plugin_id) for root in roots):
+            raise QueryError("profile_board_fence")
+        return home
+
+
+def read_profile_config(filename: Path) -> object:
+    from hermes_yaml import safe_load
+
+    # The native settings getter can ensure homes and back up config on a cold
+    # read. Validation needs only a bounded parse, not that configuration lifecycle.
+    try:
+        return safe_load(policy.read_bytes(filename))
+    except FileNotFoundError:
+        return None
+    except QueryError:
+        raise QueryError("profile_config_fence") from None
+
+
+def board_setting_present(filename: Path, plugin_id: str) -> bool:
+    """Detect any allowlist key (even null) without merging or applying settings."""
+    entry = read_profile_config(filename)
+    if entry is None:
+        return False
+    for key in ("plugins", "entries", plugin_id):
+        if not isinstance(entry, dict):
+            raise QueryError("profile_config_fence")
+        if key not in entry:
+            return False
+        entry = entry[key]
+    if not isinstance(entry, dict):
+        raise QueryError("profile_config_fence")
+    for key in ("settings", "config"):
+        settings = entry.get(key)
+        if settings is not None and not isinstance(settings, dict):
+            raise QueryError("profile_config_fence")
+        if settings is not None and "allowed_boards" in settings:
+            return True
+    return False
+
 
 def read_policy(home: Path, board: str) -> dict:
-    filename = home / "kanban" / "delivery-policy.json"
     try:
-        if filename.resolve() == filename:
-            return policy.load(filename, board)
+        return policy.load(policy.policy_file(home), board)
     except OSError:
         return {"state": "invalid", "diagnostics": ["policy_unreadable"]}
     except QueryError as exc:
-        return {"state": "invalid", "diagnostics": [str(exc)]}
-    raise QueryError("policy_path_fence")
+        code = str(exc)
+        if code == "policy_path_fence":
+            raise
+        return {"state": "missing" if code == "policy_missing" else "invalid", "diagnostics": [code]}
 
 
 def read_context(filename: Path, task_id: str, run_id: int | None, selected_policy: dict) -> dict:

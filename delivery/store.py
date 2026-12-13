@@ -32,7 +32,7 @@ CONTEXT_SCHEMA = {
 }
 
 
-def selection(params: dict, bound_home: Path, allowed: object) -> tuple[Path, str, str | None, int | None]:
+def shared_home(bound_home: Path) -> Path:
     from hermes_constants import get_default_hermes_root, get_hermes_home
 
     active_home = get_hermes_home().resolve()
@@ -41,6 +41,11 @@ def selection(params: dict, bound_home: Path, allowed: object) -> tuple[Path, st
     home = get_default_hermes_root(home=active_home).resolve()
     if os.environ.get("HERMES_KANBAN_HOME") and Path(os.environ["HERMES_KANBAN_HOME"]).resolve() != home:
         raise QueryError("store_fence")
+    return home
+
+
+def selection(params: dict, bound_home: Path, allowed: object) -> tuple[Path, str, str | None, int | None]:
+    home = shared_home(bound_home)
     pinned = any(key in os.environ for key in PINS)
     board, task_id, run_id = params.get("board"), params.get("task_id"), None
     if pinned:

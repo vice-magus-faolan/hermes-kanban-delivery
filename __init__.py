@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native registration only; both query surfaces call Queries.query."""
+"""Register native CLI commands and the two board-scoped model tools."""
 from __future__ import annotations
 
 import json
+import sys
 
 from .delivery.service import Queries
 
@@ -23,11 +24,21 @@ def schema(name: str) -> dict:
 
 def setup_cli(parser) -> None:
     commands = parser.add_subparsers(dest="delivery_operation", required=True)
+    commands.add_parser("policy-validate", help="Validate the entire shared v2 policy (operators only)")
     for operation in ("policy-check", "context"):
         command = commands.add_parser(operation)
         command.add_argument("--board")
         if operation == "context":
             command.add_argument("--task-id")
+
+
+def explicit_profile_override() -> bool:
+    # Hermes consumes --profile before plugin parsing. Stock v0.22.2 does not
+    # alias its `python -m` entry in sys.modules under the importable name.
+    main = sys.modules.get("__main__")
+    if getattr(getattr(main, "__spec__", None), "name", None) != "hermes_cli.main":
+        main = sys.modules.get("hermes_cli.main")
+    return main is not None and main.explicit_cli_profile() is not None
 
 
 def register(ctx) -> None:
@@ -36,11 +47,14 @@ def register(ctx) -> None:
         ctx.register_tool(name=name, toolset="kanban_delivery", schema=schema(name), handler=queries.tool(name))
 
     def cli(args) -> None:
-        name = "delivery_policy_check" if args.delivery_operation == "policy-check" else "delivery_context"
-        params = {"board": args.board} if args.board is not None else {}
-        if name == "delivery_context" and args.task_id is not None:
-            params["task_id"] = args.task_id
-        result = queries.query(name, params)
+        if args.delivery_operation == "policy-validate":
+            result = queries.validate_policy(profile_override=explicit_profile_override())
+        else:
+            name = "delivery_policy_check" if args.delivery_operation == "policy-check" else "delivery_context"
+            params = {"board": args.board} if args.board is not None else {}
+            if name == "delivery_context" and args.task_id is not None:
+                params["task_id"] = args.task_id
+            result = queries.query(name, params)
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
         if not result["ok"]:
             raise SystemExit(1)
