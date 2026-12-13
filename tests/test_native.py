@@ -505,14 +505,14 @@ def test_policy_validate_caps_diagnostics_without_hiding_failure_totals(validati
                                     for i, key in enumerate(keys[:128], 1)]
 
 
-def registered_policy_validation(native, capsys):
+def registered_policy_validation(manager, policy_file, capsys):
     """Audit only the real registered adapter, not native CLI startup bookkeeping."""
-    command = native.manager._cli_commands["delivery"]
+    command = manager._cli_commands["delivery"]
     parser = argparse.ArgumentParser()
     command["setup_fn"](parser)
     args = parser.parse_args(["policy-validate"])
     observed, attempted = [], []
-    reads = VALIDATION_READS.set((str(native.policy), observed))
+    reads = VALIDATION_READS.set((str(policy_file), observed))
     effects = AUDIT.set(attempted)
     status = 0
     try:
@@ -530,8 +530,59 @@ def registered_policy_validation(native, capsys):
 
 def test_policy_validate_reads_once_without_store_or_effects(native, capsys):
     native.policy.write_text(json.dumps(mixed_policy()))
-    status, reply, observed = registered_policy_validation(native, capsys)
+    status, reply, observed = registered_policy_validation(native.manager, native.policy, capsys)
     assert status == 0 and reply["state"] == "valid" and observed == ["open"]
+
+
+@pytest.mark.parametrize("scope", ["profile", "legacy", "managed", "unrestricted"])
+def test_policy_validate_uses_category_plugin_identity(validation_file, tmp_path, monkeypatch, capsys, scope):
+    import hermes_yaml as yaml
+    from hermes_cli.plugins import PluginManager
+
+    home = validation_file.parent.parent
+    plugins = home / "plugins"
+    plugin_id = "integrations/delivery-operator"
+    category_plugin = plugins / plugin_id
+    category_plugin.parent.mkdir()
+    (plugins / "kanban-delivery").rename(category_plugin)
+    validation_file.write_text(json.dumps(mixed_policy()))
+
+    manager = PluginManager()
+    try:
+        manager.discover_and_load()
+        command = manager._cli_commands["delivery"]
+        assert (command["plugin"], command["plugin_key"]) == ("kanban-delivery", plugin_id)
+
+        # Change the profile or overlay after discovery so the first handler
+        # cannot inherit a warmed native settings lookup for this configuration.
+        config_path = home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        if scope == "managed":
+            managed = tmp_path / "managed"
+            managed.mkdir()
+            monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+            config_path, config = managed / "config.yaml", {"plugins": {}}
+        entries = config["plugins"].setdefault("entries", {})
+        key = "kanban-delivery" if scope == "unrestricted" else plugin_id
+        subtree = "config" if scope == "legacy" else "settings"
+        entries[key] = {subtree: {"allowed_boards": ["project"]}}
+        config_path.write_text(yaml.safe_dump(config))
+
+        status, reply, observed = registered_policy_validation(manager, validation_file, capsys)
+    finally:
+        manager.unload()
+
+    if scope == "unrestricted":
+        assert status == 0 and observed == ["open"]
+        assert reply["state"] == "valid" and reply["boards_checked"] == 4
+    else:
+        assert status == 1 and observed == []
+        assert reply["state"] == "refused" and reply["boards_checked"] is None
+        assert reply["diagnostics"] == [{"location": "access", "code": "profile_board_fence"}]
+        selected = cli("delivery", "policy-check", "--board", "remote-build", check=False)
+        assert selected.returncode == 1
+        assert json.loads(selected.stdout) == {"ok": False, "error": "profile_board_fence"}
+    assert whole_policy_reply(status) == reply
 
 
 @pytest.mark.parametrize("scope,code", [
@@ -575,7 +626,7 @@ def test_policy_validate_refuses_before_policy_read(native, monkeypatch, tmp_pat
     reply = whole_policy_reply(1)
     assert reply["state"] == "refused" and reply["boards_checked"] is None
     assert reply["diagnostics"] == [{"location": "access", "code": code}]
-    status, audited, observed = registered_policy_validation(native, capsys)
+    status, audited, observed = registered_policy_validation(native.manager, native.policy, capsys)
     assert status == 1 and audited == reply and observed == []
 
 
@@ -583,14 +634,14 @@ def test_policy_validate_fails_closed_on_malformed_profile_config(native, capsys
     # A native loader falling back to defaults here would lose any allowlist.
     native.policy.write_text(json.dumps(mixed_policy()))
     (native.home / "config.yaml").write_text("plugins: [PRIVATE_BROKEN_CONFIG_CANARY\n")
-    status, reply, observed = registered_policy_validation(native, capsys)
+    status, reply, observed = registered_policy_validation(native.manager, native.policy, capsys)
     assert status == 1 and reply["state"] == "unavailable" and observed == []
     assert reply["diagnostics"] == [{"location": "access", "code": "policy_validation_unavailable"}]
 
 
 def test_policy_validate_does_not_enter_non_file_config_backend(native, capsys, monkeypatch):
     monkeypatch.setenv("HERMES_CONFIG_BACKEND", "remote")
-    status, reply, observed = registered_policy_validation(native, capsys)
+    status, reply, observed = registered_policy_validation(native.manager, native.policy, capsys)
     assert status == 1 and reply["state"] == "refused" and observed == []
     assert reply["diagnostics"] == [{"location": "access", "code": "profile_config_fence"}]
 
@@ -600,7 +651,7 @@ def test_policy_validate_rechecks_the_bound_profile(native, tmp_path, capsys):
 
     token = set_hermes_home_override(tmp_path / "another-profile")
     try:
-        status, reply, observed = registered_policy_validation(native, capsys)
+        status, reply, observed = registered_policy_validation(native.manager, native.policy, capsys)
     finally:
         reset_hermes_home_override(token)
     assert status == 1 and reply["state"] == "refused" and observed == []

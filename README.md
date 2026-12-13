@@ -152,12 +152,14 @@ hermes delivery policy-validate
 
 This checks the actual `kanban/delivery-policy.json` under the canonical shared
 Hermes root. No board database is needed, even for Git boards. There are no
-board, policy-file or profile overrides; explicit Hermes `--profile` selection,
-worker contexts (including incomplete pins), restricted profiles, and any
-`allowed_boards` setting in profile or managed config, even an empty or malformed
-one, are refused. The command cannot establish unrestricted access with an
-unreadable configuration or a non-file config backend. It does not validate a
-permitted subset and call that a whole-file pass.
+board, policy-file or profile overrides. The command refuses explicit Hermes
+`--profile` selection and worker contexts (including incomplete pins). It also
+refuses any `allowed_boards` setting for the loaded plugin in profile or managed
+config, including empty, null or malformed values. Hermes uses the installed
+plugin's registry key for that lookup, including category keys. An unknown plugin
+identity, unreadable configuration or non-file config backend cannot establish
+unrestricted access. The command never treats a permitted subset as a whole-file
+pass.
 
 The check requires an explicit integer `policy_version: 2`, a `boards` object
 and literal board slugs. It checks every entry with the same board rules as the

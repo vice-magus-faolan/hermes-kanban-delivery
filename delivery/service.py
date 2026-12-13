@@ -83,9 +83,13 @@ class Queries:
         home = store.shared_home(self.profile_home)
         if os.environ.get("HERMES_CONFIG_BACKEND", "").strip().lower() not in ("", "file"):
             raise QueryError("profile_config_fence")
+        # Native settings are keyed by the loaded instance, not its manifest name.
+        plugin_id = getattr(self.native_context, "plugin_id", None)
+        if not isinstance(plugin_id, str) or not plugin_id:
+            raise QueryError("profile_config_fence")
         managed = get_managed_dir()
         roots = (self.profile_home,) if managed is None else (self.profile_home, managed)
-        if any(board_setting_present(root / "config.yaml") for root in roots):
+        if any(board_setting_present(root / "config.yaml", plugin_id) for root in roots):
             raise QueryError("profile_board_fence")
         return home
 
@@ -103,12 +107,12 @@ def read_profile_config(filename: Path) -> object:
         raise QueryError("profile_config_fence") from None
 
 
-def board_setting_present(filename: Path) -> bool:
+def board_setting_present(filename: Path, plugin_id: str) -> bool:
     """Detect any allowlist key (even null) without merging or applying settings."""
     entry = read_profile_config(filename)
     if entry is None:
         return False
-    for key in ("plugins", "entries", "kanban-delivery"):
+    for key in ("plugins", "entries", plugin_id):
         if not isinstance(entry, dict):
             raise QueryError("profile_config_fence")
         if key not in entry:
