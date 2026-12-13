@@ -154,8 +154,10 @@ This checks the actual `kanban/delivery-policy.json` under the canonical shared
 Hermes root. No board database is needed, even for Git boards. There are no
 board, policy-file or profile overrides; explicit Hermes `--profile` selection,
 worker contexts (including incomplete pins), restricted profiles, and any
-configured `allowed_boards` setting, even an empty or malformed one, are
-refused. It does not validate a permitted subset and call that a whole-file pass.
+`allowed_boards` setting in profile or managed config, even an empty or malformed
+one, are refused. The command cannot establish unrestricted access with an
+unreadable configuration or a non-file config backend. It does not validate a
+permitted subset and call that a whole-file pass.
 
 The check requires an explicit integer `policy_version: 2`, a `boards` object
 and literal board slugs. It checks every entry with the same board rules as the

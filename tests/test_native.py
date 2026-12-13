@@ -537,6 +537,7 @@ def test_policy_validate_reads_once_without_store_or_effects(native, capsys):
 @pytest.mark.parametrize("scope,code", [
     ("allowlist", "profile_board_fence"), ("empty", "profile_board_fence"),
     ("malformed", "profile_board_fence"), ("null", "profile_board_fence"),
+    ("legacy", "profile_board_fence"), ("managed", "profile_board_fence"),
     ("worker", "worker_policy_fence"), ("incomplete", "worker_policy_fence"),
     ("claim-only", "worker_policy_fence"), ("delegated", "worker_policy_fence"),
     ("foreign-root", "store_fence"),
@@ -545,12 +546,20 @@ def test_policy_validate_refuses_before_policy_read(native, monkeypatch, tmp_pat
     import hermes_yaml as yaml
 
     native.policy.write_text(json.dumps(mixed_policy()))
-    allowlists = {"allowlist": [native.board], "empty": [], "malformed": "PRIVATE_ALLOWLIST_CANARY", "null": None}
+    allowlists = {"allowlist": [native.board], "empty": [], "malformed": "PRIVATE_ALLOWLIST_CANARY", "null": None,
+                  "legacy": [native.board], "managed": [native.board]}
     if scope in allowlists:
-        config_path = native.home / "config.yaml"
-        config = yaml.safe_load(config_path.read_text())
+        if scope == "managed":
+            managed = tmp_path / "managed"
+            managed.mkdir()
+            monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+            config_path = managed / "config.yaml"
+            config = {"plugins": {}}
+        else:
+            config_path = native.home / "config.yaml"
+            config = yaml.safe_load(config_path.read_text())
         entry = config["plugins"].setdefault("entries", {}).setdefault("kanban-delivery", {})
-        entry["settings"] = {"allowed_boards": allowlists[scope]}
+        entry["config" if scope == "legacy" else "settings"] = {"allowed_boards": allowlists[scope]}
         config_path.write_text(yaml.safe_dump(config))
     elif scope == "worker":
         native.claim()
@@ -568,6 +577,22 @@ def test_policy_validate_refuses_before_policy_read(native, monkeypatch, tmp_pat
     assert reply["diagnostics"] == [{"location": "access", "code": code}]
     status, audited, observed = registered_policy_validation(native, capsys)
     assert status == 1 and audited == reply and observed == []
+
+
+def test_policy_validate_fails_closed_on_malformed_profile_config(native, capsys):
+    # A native loader falling back to defaults here would lose any allowlist.
+    native.policy.write_text(json.dumps(mixed_policy()))
+    (native.home / "config.yaml").write_text("plugins: [PRIVATE_BROKEN_CONFIG_CANARY\n")
+    status, reply, observed = registered_policy_validation(native, capsys)
+    assert status == 1 and reply["state"] == "unavailable" and observed == []
+    assert reply["diagnostics"] == [{"location": "access", "code": "policy_validation_unavailable"}]
+
+
+def test_policy_validate_does_not_enter_non_file_config_backend(native, capsys, monkeypatch):
+    monkeypatch.setenv("HERMES_CONFIG_BACKEND", "remote")
+    status, reply, observed = registered_policy_validation(native, capsys)
+    assert status == 1 and reply["state"] == "refused" and observed == []
+    assert reply["diagnostics"] == [{"location": "access", "code": "profile_config_fence"}]
 
 
 def test_policy_validate_rechecks_the_bound_profile(native, tmp_path, capsys):

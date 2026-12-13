@@ -11,7 +11,6 @@ from . import context, policy, store
 from .values import QueryError
 
 OPERATIONS = {"delivery_policy_check": {"board"}, "delivery_context": {"board", "task_id"}}
-_ABSENT = object()
 
 
 class Queries:
@@ -73,6 +72,7 @@ class Queries:
 
     def operator_home(self, profile_override: bool) -> Path:
         from agent.delegation_context import KANBAN_ENV_KEYS, is_dispatcher_owned_worker_context
+        from hermes_cli.managed_scope import get_managed_dir
 
         pins = (*store.PINS, *KANBAN_ENV_KEYS, "HERMES_KANBAN_BOARD")
         if (any(key in os.environ for key in pins) or os.environ.get("HERMES_SESSION_SOURCE") == "kanban"
@@ -81,10 +81,48 @@ class Queries:
         if profile_override:
             raise QueryError("profile_fence")
         home = store.shared_home(self.profile_home)
-        # Any explicit setting narrows or invalidates eligibility, including null.
-        if self.native_context.get_config("allowed_boards", _ABSENT) is not _ABSENT:
+        if os.environ.get("HERMES_CONFIG_BACKEND", "").strip().lower() not in ("", "file"):
+            raise QueryError("profile_config_fence")
+        managed = get_managed_dir()
+        roots = (self.profile_home,) if managed is None else (self.profile_home, managed)
+        if any(board_setting_present(root / "config.yaml") for root in roots):
             raise QueryError("profile_board_fence")
         return home
+
+
+def read_profile_config(filename: Path) -> object:
+    from hermes_yaml import safe_load
+
+    # The native settings getter can ensure homes and back up config on a cold
+    # read. Validation needs only a bounded parse, not that configuration lifecycle.
+    try:
+        return safe_load(policy.read_bytes(filename))
+    except FileNotFoundError:
+        return None
+    except QueryError:
+        raise QueryError("profile_config_fence") from None
+
+
+def board_setting_present(filename: Path) -> bool:
+    """Detect any allowlist key (even null) without merging or applying settings."""
+    entry = read_profile_config(filename)
+    if entry is None:
+        return False
+    for key in ("plugins", "entries", "kanban-delivery"):
+        if not isinstance(entry, dict):
+            raise QueryError("profile_config_fence")
+        if key not in entry:
+            return False
+        entry = entry[key]
+    if not isinstance(entry, dict):
+        raise QueryError("profile_config_fence")
+    for key in ("settings", "config"):
+        settings = entry.get(key)
+        if settings is not None and not isinstance(settings, dict):
+            raise QueryError("profile_config_fence")
+        if settings is not None and "allowed_boards" in settings:
+            return True
+    return False
 
 
 def read_policy(home: Path, board: str) -> dict:

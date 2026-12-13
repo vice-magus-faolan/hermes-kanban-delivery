@@ -89,11 +89,8 @@ def policy_file(home: Path) -> Path:
 
 
 def read_bytes(filename: Path) -> bytes:
-    try:
-        # Nonblocking open lets us reject a FIFO without waiting for a writer.
-        descriptor = os.open(filename, os.O_RDONLY | os.O_NONBLOCK)
-    except FileNotFoundError:
-        raise QueryError("policy_missing") from None
+    # Nonblocking open lets us reject a FIFO without waiting for a writer.
+    descriptor = os.open(filename, os.O_RDONLY | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise QueryError("policy_not_regular")
@@ -120,7 +117,10 @@ def reject_non_json_number(_: str) -> None:
 
 
 def load_document(filename: Path, *, strict: bool = False) -> dict:
-    raw = read_bytes(filename)
+    try:
+        raw = read_bytes(filename)
+    except FileNotFoundError:
+        raise QueryError("policy_missing") from None
     try:
         if strict:
             policy = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_non_json_number)
