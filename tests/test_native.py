@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 
@@ -22,11 +23,20 @@ ROOT = Path(__file__).resolve().parents[1]
 FIRST_USE_TARGET = "v0.23.6"
 SHA = "a" * 40
 OTHER = "b" * 40
-AUDIT = contextvars.ContextVar("query_audit", default=None)
+AUDIT: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("query_audit", default=None)
 VALIDATION_READS = contextvars.ContextVar("validation_reads", default=None)
+SYNC_ACCESS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("sync_access", default=None)
 
 
 def audit(event, args):
+    access = SYNC_ACCESS.get()
+    if access is not None:
+        if event in {"os.scandir", "sqlite3.connect"}:
+            access.append(event)
+        if event == "open" and isinstance(args[0], str):
+            filename = Path(args[0]).name
+            if filename in {"delivery-policy.json", "boards", "board.json"}:
+                access.append(filename)
     reads = VALIDATION_READS.get()
     if reads is not None:
         policy_file, observed = reads
@@ -534,8 +544,9 @@ def test_policy_validate_reads_once_without_store_or_effects(native, capsys):
     assert status == 0 and reply["state"] == "valid" and observed == ["open"]
 
 
+@pytest.mark.parametrize("operation", ["policy-validate", "policy-sync"])
 @pytest.mark.parametrize("scope", ["profile", "legacy", "managed", "unrestricted"])
-def test_policy_validate_uses_category_plugin_identity(validation_file, tmp_path, monkeypatch, capsys, scope):
+def test_whole_policy_uses_category_plugin_identity(validation_file, tmp_path, monkeypatch, capsys, scope, operation):
     import hermes_yaml as yaml
     from hermes_cli.plugins import PluginManager
 
@@ -568,6 +579,17 @@ def test_policy_validate_uses_category_plugin_identity(validation_file, tmp_path
         entries[key] = {subtree: {"allowed_boards": ["project"]}}
         config_path.write_text(yaml.safe_dump(config))
 
+        if operation == "policy-sync":
+            expected = 0 if scope == "unrestricted" else 1
+            flags = [] if expected == 0 else ["--apply"]
+            status, reply, observed = registered_policy_sync(manager, capsys, *flags, read_only=True)
+            assert status == expected and sync_reply(expected, *flags) == reply
+            if expected == 0:
+                assert reply["state"] == "preview" and observed == ["delivery-policy.json"]
+            else:
+                assert reply["state"] == "refused" and reply["error"] == "profile_board_fence"
+                assert observed == []
+            return
         status, reply, observed = registered_policy_validation(manager, validation_file, capsys)
     finally:
         manager.unload()
@@ -667,6 +689,305 @@ def test_policy_validate_has_no_runtime_selector(validation_file):
     reply = whole_policy_reply(1, "--profile", "default")
     assert reply["state"] == "refused" and reply["boards_checked"] is None
     assert reply["diagnostics"] == [{"location": "access", "code": "profile_fence"}]
+
+
+def sync_reply(status=0, *flags, global_flags=()):
+    completed = cli(*global_flags, "delivery", "policy-sync", *flags, check=False)
+    assert completed.returncode == status, completed.stdout + completed.stderr
+    assert len(completed.stdout.encode("utf-8")) <= 32768
+    output = completed.stdout + completed.stderr
+    assert not any(value in output for value in ("PRIVATE_", "delivery-policy.json", "Traceback",
+                                                  "/synthetic/", "refs/heads/", "reviewer"))
+    reply = json.loads(completed.stdout)
+    assert reply["ok"] is (status == 0)
+    return reply
+
+
+def registered_policy_sync(manager, capsys, *flags, read_only=False):
+    command = manager._cli_commands["delivery"]
+    parser = argparse.ArgumentParser()
+    command["setup_fn"](parser)
+    args = parser.parse_args(["policy-sync", *flags])
+    observed, attempted = [], []
+    status = 0
+    access = SYNC_ACCESS.set(observed)
+    effects = AUDIT.set(attempted) if read_only else None
+    try:
+        command["handler_fn"](args)
+    except SystemExit as exc:
+        status = exc.code
+    finally:
+        if effects is not None:
+            AUDIT.reset(effects)
+        SYNC_ACCESS.reset(access)
+    assert attempted == [] and "sqlite3.connect" not in observed
+    out, err = capsys.readouterr()
+    assert "PRIVATE_" not in out + err
+    return status, json.loads(out), observed
+
+
+def test_policy_sync_installed_preview_apply_and_repeat(validation_file):
+    from hermes_cli import kanban_db as kb
+
+    kb.create_board("project", default_workdir="/PRIVATE_ALREADY_REGISTERED")
+    kb.create_board("triage", name="PRIVATE_BOARD_DISPLAY")
+    kb.create_board("build", default_workdir="/PRIVATE_DO_NOT_PROBE")
+    kb.create_board("retired")
+    kb.remove_board("retired", archive=True)
+    kb.write_board_metadata("default", default_workdir="/PRIVATE_INBOX_WORKSPACE")
+    stub = kb.boards_root() / "db-only"
+    stub.mkdir()
+    (stub / "kanban.db").write_bytes(b"not a usable sqlite database")
+    pointer = validation_file.parent / "current"
+    pointer.write_text("project\n")
+
+    # A float round trip would lose precision. An escaped boards key tests
+    # that insertion follows JSON structure rather than a spelling match.
+    doc = mixed_policy()
+    doc["boards"]["project"].update(enforcement={"history": ["PRIVATE_ENFORCEMENT"]})
+    raw = json.dumps(doc, indent=2).replace('"boards"', r'"\u0062oards"', 1).encode()
+    raw = raw[:-1] + b', "exact": 0.12345678901234567890123456789}\n'
+    validation_file.write_bytes(raw)
+    validation_file.chmod(0o640)
+    before = validation_file.stat()
+    unrelated = {p: p.read_bytes() for p in validation_file.parent.rglob("*")
+                 if p.is_file() and p != validation_file}
+    preview = sync_reply()
+    proposals = [{"board": "build", "mode": "unconfigured"}, {"board": "default", "mode": "none"},
+                 {"board": "triage", "mode": "none"}]
+    assert preview == {"ok": True, "schema_version": 1, "state": "preview", "boards_scanned": 5,
+                       "registered": 1, "archived": 1, "missing": 3, "omitted": 0, "proposals": proposals}
+    assert validation_file.read_bytes() == raw and validation_file.stat().st_ino == before.st_ino
+    assert sync_reply(0, "--apply") == dict(preview, state="applied")
+    persisted = validation_file.read_bytes()
+    actual = json.loads(persisted)
+    assert actual.pop("exact") == json.loads(raw)["exact"]
+    assert b'"exact": 0.12345678901234567890123456789' in persisted
+    boards = actual["boards"]
+    for slug, mode in [("build", "unconfigured"), ("triage", "none")]:
+        entry = boards.pop(slug)
+        assert entry["mode"] == mode and set(entry) <= {"mode", "reason"}
+    inbox = boards.pop("default")
+    assert inbox["mode"] == "none" and inbox["advisory"].startswith("non-moving:")
+    assert inbox["role"] == "general-inbox-triage-lightweight-coordination"
+    assert actual == doc
+    after = validation_file.stat()
+    assert (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)) == (before.st_uid, before.st_gid, 0o640)
+    assert whole_policy_reply(0)["boards_checked"] == 7
+    assert sync_reply(0, "--apply") == dict(preview, state="unchanged", registered=4, missing=0, proposals=[])
+    assert validation_file.read_bytes() == persisted and validation_file.stat().st_ino == after.st_ino
+    assert {p: p.read_bytes() for p in validation_file.parent.rglob("*")
+            if p.is_file() and p != validation_file} == unrelated
+    assert not (validation_file.parent.parent / "kanban.db").exists()
+
+
+def test_policy_sync_attempts_no_effects_for_preview_or_unchanged(native, capsys):
+    native.policy.write_text(json.dumps(mixed_policy()))
+    status, reply, access = registered_policy_sync(native.manager, capsys, read_only=True)
+    assert status == 0 and reply["state"] == "preview"
+    assert access == ["delivery-policy.json", "boards", "os.scandir", "board.json"]
+    assert reply["proposals"] == [{"board": "default", "mode": "none"}]
+    assert sync_reply(0, "--apply")["state"] == "applied"
+    status, reply, access = registered_policy_sync(native.manager, capsys, "--apply", read_only=True)
+    assert status == 0 and reply["state"] == "unchanged" and "delivery-policy.json" in access
+    assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
+
+
+@pytest.mark.parametrize("signal_name,code", [("HERMES_SESSION_SOURCE", "worker_policy_fence"),
+                                             ("HERMES_KANBAN_HOME", "store_fence")])
+def test_policy_sync_refuses_before_access(native, monkeypatch, tmp_path, capsys, signal_name, code):
+    value = "kanban" if signal_name == "HERMES_SESSION_SOURCE" else str(tmp_path / "PRIVATE_ROOT")
+    monkeypatch.setenv(signal_name, value)
+    reply = sync_reply(1, "--apply")
+    assert reply["state"] == "refused" and reply["error"] == code
+    assert registered_policy_sync(native.manager, capsys, "--apply", read_only=True) == (1, reply, [])
+
+
+def test_policy_sync_requires_the_exact_switch_and_refuses_explicit_profile(validation_file):
+    validation_file.write_text(json.dumps(mixed_policy()))
+    for args in [("--app",), ("--apply=1",), ("--policy", "ignored"), ("--board", "default")]:
+        completed = cli("delivery", "policy-sync", *args, check=False)
+        assert completed.returncode == 2 and not completed.stdout
+    assert sync_reply(1, "--apply", global_flags=("--profile", "default"))["error"] == "profile_fence"
+    assert sync_reply()["proposals"] == [{"board": "default", "mode": "none"}]
+
+
+def test_policy_sync_distinguishes_active_profile_from_explicit_selection(validation_file, installed):
+    home = validation_file.parent.parent
+    shutil.copytree(installed, home / "profiles" / "operator")
+    (home / "active_profile").write_text("operator\n")
+    validation_file.write_text(json.dumps(mixed_policy()))
+    assert sync_reply()["proposals"] == [{"board": "default", "mode": "none"}]
+    assert sync_reply(1, "--apply", global_flags=("--profile", "operator"))["error"] == "profile_fence"
+
+
+@pytest.mark.parametrize("raw,code", [(None, "policy_missing"),
+                                     (b'{"policy_version":2,"boards":{"broken":{}}}', "policy_invalid"),
+                                     (b'{"policy_version":2,"boards":{},"boards":{}}', "policy_duplicate_key")])
+def test_policy_sync_will_not_initialize_or_repair_policy(validation_file, raw, code):
+    if raw is not None:
+        validation_file.write_bytes(raw)
+    assert sync_reply(1, "--apply")["error"] == code
+    assert (validation_file.read_bytes() if validation_file.exists() else None) == raw
+    assert set(validation_file.parent.iterdir()) == ({validation_file} if raw is not None else set())
+
+
+@pytest.mark.parametrize("damage,code", [("incomplete", "inventory_invalid"), ("duplicate", "inventory_invalid"),
+                                         ("unreadable", "inventory_invalid"), ("link", "inventory_invalid"),
+                                         ("alias", "inventory_invalid"), ("fifo", "inventory_invalid"),
+                                         ("large", "inventory_metadata_limit"), ("root-link", "inventory_invalid")])
+def test_policy_sync_refuses_unreliable_inventory(validation_file, tmp_path, damage, code):
+    from hermes_cli import kanban_db as kb
+
+    raw = json.dumps(mixed_policy()).encode()
+    validation_file.write_bytes(raw)
+    kb.create_board("otherwise-eligible")
+    kb.create_board("location")
+    marker = kb.board_metadata_path("location")
+    if damage == "incomplete":
+        marker.write_text('{"slug":"location","archived":false}')
+    elif damage == "duplicate":
+        marker.write_text('{"slug":"location","archived":false,"archived":true,"default_workdir":null}')
+    elif damage == "unreadable":
+        marker.chmod(0)
+    elif damage == "link":
+        target = tmp_path / "PRIVATE_TARGET"
+        marker.rename(target)
+        marker.symlink_to(target)
+    elif damage == "alias":
+        marker.parent.rename(marker.parent.with_name("Location"))
+    elif damage == "fifo":
+        marker.unlink()
+        os.mkfifo(marker)
+    elif damage == "large":
+        marker.write_bytes(b" " * 65537)
+    else:
+        target = tmp_path / "PRIVATE_INVENTORY"
+        kb.boards_root().rename(target)
+        kb.boards_root().symlink_to(target, target_is_directory=True)
+    result = sync_reply(1, "--apply")
+    assert result["error"] == code and "proposals" not in result
+    assert validation_file.read_bytes() == raw
+    assert set(validation_file.parent.iterdir()) == {validation_file, kb.boards_root()}
+
+
+@pytest.mark.parametrize("damage,code", [("link", "policy_path_fence"), ("hardlink", "policy_path_fence"),
+                                         ("xattr", "policy_protection_unsupported")])
+def test_policy_sync_will_not_remove_existing_file_protections(validation_file, tmp_path, damage, code):
+    raw = json.dumps(mixed_policy()).encode()
+    validation_file.write_bytes(raw)
+    target = tmp_path / "PRIVATE_ORIGINAL"
+    if damage == "link":
+        validation_file.rename(target)
+        validation_file.symlink_to(target)
+    elif damage == "hardlink":
+        os.link(validation_file, target)
+    else:
+        os.setxattr(validation_file, "user.delivery-test", b"protection")
+    before = validation_file.lstat()
+    assert sync_reply(1, "--apply")["error"] == code
+    assert validation_file.read_bytes() == raw and validation_file.lstat().st_ino == before.st_ino
+    if damage == "xattr":
+        assert os.getxattr(validation_file, "user.delivery-test") == b"protection"
+    else:
+        assert target.read_bytes() == raw
+
+
+@pytest.mark.parametrize("size,registered,code", [(1048576, True, None),
+                                                   (1048576, False, "policy_candidate_size_limit"),
+                                                   (1048577, True, "policy_size_limit")])
+def test_policy_sync_bounds_input_and_candidate_bytes(validation_file, size, registered, code):
+    doc = {"policy_version": 2, "boards": {"default": {"mode": "none"}} if registered else {}}
+    raw = json.dumps(dict(doc, extension="é"), ensure_ascii=False).encode()
+    raw = raw[:-2] + b"x" * (size - len(raw)) + raw[-2:]
+    validation_file.write_bytes(raw)
+    reply = sync_reply(0 if code is None else 1, "--apply")
+    assert (reply.get("error"), reply["state"]) == (code, "unchanged" if code is None else "failed")
+    assert validation_file.read_bytes() == raw and set(validation_file.parent.iterdir()) == {validation_file}
+
+
+def test_policy_sync_report_sample_does_not_limit_apply(validation_file):
+    from hermes_cli import kanban_db as kb
+
+    validation_file.write_text('{"policy_version":2,"boards":{}}')
+    # Native metadata is sufficient: the handler must not open or need a DB.
+    slugs = [f"board-{i:03d}" + "a" * 55 for i in range(130)]
+    for slug in reversed(slugs):
+        kb.write_board_metadata(slug)
+    reply = sync_reply()
+    assert reply["missing"] == reply["boards_scanned"] == 131 and reply["omitted"] == 3
+    assert reply["proposals"] == [{"board": slug, "mode": "none"} for slug in slugs[:128]]
+    assert sync_reply(0, "--apply") == dict(reply, state="applied")
+    assert list(json.loads(validation_file.read_bytes())["boards"]) == [*slugs, "default"]
+
+
+def test_policy_sync_bounds_directory_scan(validation_file):
+    from hermes_cli import kanban_db as kb
+
+    raw = b'{"policy_version":2,"boards":{}}'
+    validation_file.write_bytes(raw)
+    kb.boards_root().mkdir()
+    for i in range(513):
+        (kb.boards_root() / f"stub-{i}").mkdir()
+    assert sync_reply(1, "--apply")["error"] == "inventory_limit"
+    assert validation_file.read_bytes() == raw
+
+
+@pytest.mark.parametrize("fault", ["replace-failure", "replacement", "edit", "inventory-edit", "concurrent-apply",
+                                  "directory-sync-failure"])
+def test_policy_sync_enforces_commit_boundary(native, monkeypatch, capsys, fault):
+    raw = json.dumps(mixed_policy()).encode()
+    native.policy.write_bytes(raw)
+    original_inode = native.policy.stat().st_ino
+    initial_files = set(native.policy.parent.iterdir())
+    replacement = native.policy.with_name("competing-edit")
+    if fault == "replacement":
+        replacement.write_bytes(raw)  # same bytes, different identity
+    competing = raw + b"\n"
+    real_sync, real_replace = os.fsync, os.replace
+    observed = []
+
+    def before_commit(fd):
+        real_sync(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if fault == "directory-sync-failure":
+                raise OSError("PRIVATE_DIRECTORY_SYNC")
+            return
+        if fault == "replacement":
+            real_replace(replacement, native.policy)
+        elif fault == "edit":
+            native.policy.write_bytes(competing)
+        elif fault == "inventory-edit":
+            native.kb.write_board_metadata(native.board, archived=True)
+        elif fault == "concurrent-apply":
+            result = sync_reply(1, "--apply")
+            assert result["error"] == "policy_sync_busy"
+        observed.append("staged")
+
+    def publish(source, destination, **kwargs):
+        observed.append("publish")
+        if fault == "replace-failure":
+            raise PermissionError("PRIVATE_REPLACE_FAILURE")
+        real_replace(source, destination, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fsync", before_commit)
+        mp.setattr(os, "replace", publish)
+        status, reply, _ = registered_policy_sync(native.manager, capsys, "--apply")
+
+    assert set(native.policy.parent.iterdir()) == initial_files
+    if fault in {"concurrent-apply", "directory-sync-failure"}:
+        assert status == 0 and reply["state"] == "applied" and observed == ["staged", "publish"]
+        assert reply.get("warning") == ("policy_directory_sync_failed" if fault == "directory-sync-failure" else None)
+        assert set(json.loads(native.policy.read_bytes())["boards"]) == {*mixed_policy()["boards"], "default"}
+        assert sync_reply(0, "--apply")["state"] == "unchanged"
+    elif fault == "replace-failure":
+        assert status == 1 and reply["error"] == "policy_write_failed" and observed == ["staged", "publish"]
+        assert native.policy.read_bytes() == raw and native.policy.stat().st_ino == original_inode
+    else:
+        assert status == 1 and reply["error"] == "policy_stale" and observed == ["staged"]
+        assert native.policy.read_bytes() == (competing if fault == "edit" else raw)
+        assert (native.policy.stat().st_ino == original_inode) is (fault != "replacement")
 
 
 @pytest.mark.parametrize("diagnostic", ["policy_unreadable", "policy_nesting_limit"])

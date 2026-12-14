@@ -1,6 +1,7 @@
 # Hermes Kanban Delivery
 
-Read-only delivery observations for native Hermes Kanban. GPL-3.0-or-later.
+Delivery observations and operator policy commands for native Hermes Kanban.
+GPL-3.0-or-later.
 
 ## Storage support: read before installing
 
@@ -72,9 +73,9 @@ stock default); Hermes plugin-host isolation does not expose plugin CLI commands
 Do not relax a profile's isolation to make the commands appear.
 
 For a new installation, choose a trusted full commit SHA. This example pins an
-older delivered revision for the two selected-board queries. To use
-`policy-validate`, choose a trusted revision that includes that command. Review
-the source before enabling it:
+older delivered revision for the two selected-board queries. For whole-policy
+validation or synchronization, choose a trusted revision that includes the
+respective command. Review the source before enabling it:
 
 ```sh
 hermes plugins install vice-magus-faolan/hermes-kanban-delivery \
@@ -205,6 +206,81 @@ the policy, open a board database, run Git/SSH or commands, or use the network.
 Native CLI startup may still write its own logs or bootstrap files. No result
 grants delivery, reviewer or effect authority. If a sibling is broken, use
 `policy-check` or `context` for an otherwise valid individual board.
+
+### Preview and add missing board policies
+
+From the active, unrestricted operator profile, run a read-only preview:
+
+```sh
+hermes delivery policy-sync
+```
+
+This uses the same access checks as `policy-validate`. The command refuses
+workers (including Kanban session source without task pins), restricted plugin
+instances, mismatched roots and explicit `-p`/`--profile` on the command line.
+An unrestricted profile selected before launch is not a command-line override.
+There are no board, policy-file or store selectors.
+
+The command reads the existing UTF-8 v2 policy and the native `board.json`
+identity markers. `default` exists even without a marker and is a non-moving
+inbox for triage and coordination. Other boards with no default workspace get
+`none`; those with a workspace get `unconfigured` until explicitly registered.
+The handler never probes a workspace path. Archived boards and directories
+without a marker (including DB-only stubs) are not added. Existing entries are
+never refreshed or pruned. A marker, when present, must match the literal
+directory slug and include native archive and workspace fields; malformed,
+unreadable, linked or ambiguous inputs stop sync rather than falling back to
+default metadata. The scan is bounded to 512 immediate inventory entries and
+64 KiB per marker. The input and full candidate each have a 1 MiB limit.
+
+When the preview is acceptable, and only with exclusive operator access to the
+policy and board inventory, run:
+
+```sh
+hermes delivery policy-sync --apply
+hermes delivery policy-validate
+```
+
+Use the exact `--apply` spelling; the command does not accept abbreviations.
+Apply recomputes the plan from current inputs, not from a saved preview. Exit
+`0` returns `preview`, `applied` or `unchanged`. Counts distinguish scanned
+boards, archived boards, already registered active boards and missing entries.
+The reply shows up to 128 proposals in slug order and reports how many it
+omitted. Apply adds *all* reported missing entries, not just the visible sample.
+The JSON reply is at most 32 KiB and contains no policy values beyond proposed
+modes, no paths and no raw errors. Exit `1` reports `failed` or `refused` with a
+safe code. Invalid CLI syntax exits `2`. An unchanged apply does not rewrite
+the policy.
+
+Run apply as the policy owner on a trusted local filesystem. Exclude the
+incumbent dispatch and maintenance writers, manual editors and concurrent
+board changes before running it; this command does not stop or replace them.
+Cooperating applies lock the existing `kanban` directory without a lock file;
+a second apply while the lock is held fails with `policy_sync_busy`. The
+handler checks the inventory and the policy identity and bytes again just
+before replacement. `policy_stale` means a new preview is needed. Neither the
+lock nor the checks exclude independent writers that ignore the lock.
+
+Apply inserts only new entries into `kanban/delivery-policy.json` under the
+canonical shared Hermes root. It validates the full candidate before staging,
+preserves existing policy bytes and the file's owner, group and permission bits,
+and refuses unsupported protections (e.g. hard links, extended attributes or
+ACLs). It writes a private temporary sibling and publishes via one atomic
+replace. A pre-replacement failure leaves the incumbent policy in place and
+removes the temporary in normal error handling. If an interruption or cleanup
+failure leaves a `.delivery-policy-sync-*.tmp` file, do not install it: confirm
+no apply is active, have the owner inspect and remove that file, and preview
+again. An `applied` reply with `policy_directory_sync_failed` means replacement
+occurred but crash durability could not be confirmed; check the persisted
+policy rather than assuming rollback. Keep an owner-controlled backup before
+applying if recovery is needed. Restore only under exclusive access and after
+checking for intervening decisions.
+
+Preview and refusal do not write application files. Neither command reads
+board databases, runs subprocesses, uses the network, mutates boards or tasks,
+registers repositories, or grants delivery or effect authority. The two model
+tools and whole-policy validation remain read-only; native CLI startup still
+owns its separate log and bootstrap behavior.
 
 ## Results and boundaries
 

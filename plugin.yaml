@@ -1,7 +1,7 @@
 name: kanban-delivery
 version: 0.1.0
 kind: standalone
-description: "Read-only selected-board delivery policy and native artifact context."
+description: "Native delivery observations and operator-only board policy synchronization."
 author: Hermes Kanban Delivery contributors
 license: GPL-3.0-or-later
 platforms:

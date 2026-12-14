@@ -56,6 +56,11 @@ The v0.23.6 first-use test checks the enabled Git pin and calls both public comm
 in fresh processes against a native task. It verifies the selected policy,
 task identity and phase, observation-only status and unchanged records.
 
+Policy sync tests use installed CLI entrypoints and native board producers in
+disposable homes. They compare the published policy with the original decisions
+and extensions, audit the registered handler separately from native startup,
+and contrast contention, stale inputs and failed publication with a real apply.
+
 The application-effects check observes attempted process/network/filesystem/SQLite
 effects at the Python audit boundary; SQLite-managed reader WAL/SHM bookkeeping
 is permitted. Intact-store first-call and partial-sidecar fixtures compare complete

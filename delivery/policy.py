@@ -116,14 +116,22 @@ def reject_non_json_number(_: str) -> None:
     raise QueryError("policy_malformed")
 
 
+def strict_json(raw: bytes | str):
+    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_non_json_number)
+
+
 def load_document(filename: Path, *, strict: bool = False) -> dict:
     try:
         raw = read_bytes(filename)
     except FileNotFoundError:
         raise QueryError("policy_missing") from None
+    return decode_document(raw, strict=strict)
+
+
+def decode_document(raw: bytes | str, *, strict: bool) -> dict:
     try:
         if strict:
-            policy = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_non_json_number)
+            policy = strict_json(raw)
         else:
             policy = json.loads(raw)
     except QueryError:
