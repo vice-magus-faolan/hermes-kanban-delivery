@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextvars
 from contextlib import closing
+import errno
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from unittest.mock import patch
+import warnings
 
 import pytest
 from hermes_cli.kanban_db_connect import connect
@@ -25,18 +28,46 @@ SHA = "a" * 40
 OTHER = "b" * 40
 AUDIT: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("query_audit", default=None)
 VALIDATION_READS = contextvars.ContextVar("validation_reads", default=None)
-SYNC_ACCESS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("sync_access", default=None)
+SYNC_ACCESS = contextvars.ContextVar("sync_access", default=None)
+SYNC_OPEN_PARENT = contextvars.ContextVar("sync_open_parent", default=None)
+
+
+def sync_access_path(path, parent_fd):
+    if path is None:  # scandir()/listdir() default to the working directory
+        return Path.cwd()
+    if isinstance(path, int):
+        return Path(os.readlink(f"/proc/self/fd/{path}"))
+    target = Path(os.fsdecode(path))
+    if parent_fd is not None and not target.is_absolute():
+        target = Path(os.readlink(f"/proc/self/fd/{parent_fd}")) / target
+    return Path(os.path.abspath(target))
+
+
+def record_sync_access(event, path, policy_file, observed):
+    if event == "open" and isinstance(path, int):
+        return  # fdopen wraps an existing descriptor; it does not open a path.
+    try:
+        target = sync_access_path(path, SYNC_OPEN_PARENT.get() if event == "open" else None)
+    except OSError:
+        observed.append((event, "unattributed"))
+        return
+    kanban = policy_file.parent
+    boards = kanban / "boards"
+    if target in {kanban, policy_file} or target.is_relative_to(boards):
+        observed.append((event, target.relative_to(kanban).as_posix()))
+    elif target.name in {policy_file.name, boards.name, "board.json"}:
+        # Keep unexpected policy/inventory attempts (e.g. through a wrong root).
+        observed.append((event, f"unexpected:{target.name}"))
 
 
 def audit(event, args):
     access = SYNC_ACCESS.get()
     if access is not None:
-        if event in {"os.scandir", "sqlite3.connect"}:
-            access.append(event)
-        if event == "open" and isinstance(args[0], str):
-            filename = Path(args[0]).name
-            if filename in {"delivery-policy.json", "boards", "board.json"}:
-                access.append(filename)
+        policy_file, observed = access
+        if event == "sqlite3.connect":
+            observed.append(event)
+        elif event in {"open", "os.scandir", "os.listdir"}:
+            record_sync_access(event, args[0], policy_file, observed)
     reads = VALIDATION_READS.get()
     if reads is not None:
         policy_file, observed = reads
@@ -548,6 +579,7 @@ def test_policy_validate_reads_once_without_store_or_effects(native, capsys):
 @pytest.mark.parametrize("scope", ["profile", "legacy", "managed", "unrestricted"])
 def test_whole_policy_uses_category_plugin_identity(validation_file, tmp_path, monkeypatch, capsys, scope, operation):
     import hermes_yaml as yaml
+    from hermes_cli import kanban_db as kb
     from hermes_cli.plugins import PluginManager
 
     home = validation_file.parent.parent
@@ -557,6 +589,8 @@ def test_whole_policy_uses_category_plugin_identity(validation_file, tmp_path, m
     category_plugin.parent.mkdir()
     (plugins / "kanban-delivery").rename(category_plugin)
     validation_file.write_text(json.dumps(mixed_policy()))
+    if operation == "policy-sync":
+        kb.create_board("project")
 
     manager = PluginManager()
     try:
@@ -582,10 +616,10 @@ def test_whole_policy_uses_category_plugin_identity(validation_file, tmp_path, m
         if operation == "policy-sync":
             expected = 0 if scope == "unrestricted" else 1
             flags = [] if expected == 0 else ["--apply"]
-            status, reply, observed = registered_policy_sync(manager, capsys, *flags, read_only=True)
+            status, reply, observed = registered_policy_sync(manager, validation_file, capsys, *flags, read_only=True)
             assert status == expected and sync_reply(expected, *flags) == reply
             if expected == 0:
-                assert reply["state"] == "preview" and observed == ["delivery-policy.json"]
+                assert reply["state"] == "preview" and observed == SYNC_PROJECT_READS
             else:
                 assert reply["state"] == "refused" and reply["error"] == "profile_board_fence"
                 assert observed == []
@@ -703,23 +737,39 @@ def sync_reply(status=0, *flags, global_flags=()):
     return reply
 
 
-def registered_policy_sync(manager, capsys, *flags, read_only=False):
+SYNC_PROJECT_READS = [("open", "."), ("open", "delivery-policy.json"), ("open", "boards"),
+                      ("os.scandir", "boards"), ("open", "boards/project"), ("open", "boards/project/board.json")]
+
+
+def registered_policy_sync(manager, policy_file, capsys, *flags, read_only=False):
     command = manager._cli_commands["delivery"]
     parser = argparse.ArgumentParser()
     command["setup_fn"](parser)
     args = parser.parse_args(["policy-sync", *flags])
     observed, attempted = [], []
+    real_open = os.open
+
+    def open_with_parent(path, flags, mode=0o777, *, dir_fd=None):
+        # CPython's pre-open event carries the path but not dir_fd. Supply the
+        # parent for attribution without dropping failed opens or replacing I/O.
+        token = SYNC_OPEN_PARENT.set(dir_fd)
+        try:
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+        finally:
+            SYNC_OPEN_PARENT.reset(token)
+
     status = 0
-    access = SYNC_ACCESS.set(observed)
-    effects = AUDIT.set(attempted) if read_only else None
-    try:
-        command["handler_fn"](args)
-    except SystemExit as exc:
-        status = exc.code
-    finally:
-        if effects is not None:
-            AUDIT.reset(effects)
-        SYNC_ACCESS.reset(access)
+    with patch.object(os, "open", open_with_parent):
+        access = SYNC_ACCESS.set((policy_file, observed))
+        effects = AUDIT.set(attempted) if read_only else None
+        try:
+            command["handler_fn"](args)
+        except SystemExit as exc:
+            status = exc.code
+        finally:
+            if effects is not None:
+                AUDIT.reset(effects)
+            SYNC_ACCESS.reset(access)
     assert attempted == [] and "sqlite3.connect" not in observed
     out, err = capsys.readouterr()
     assert "PRIVATE_" not in out + err
@@ -783,13 +833,13 @@ def test_policy_sync_installed_preview_apply_and_repeat(validation_file):
 
 def test_policy_sync_attempts_no_effects_for_preview_or_unchanged(native, capsys):
     native.policy.write_text(json.dumps(mixed_policy()))
-    status, reply, access = registered_policy_sync(native.manager, capsys, read_only=True)
+    status, reply, access = registered_policy_sync(native.manager, native.policy, capsys, read_only=True)
     assert status == 0 and reply["state"] == "preview"
-    assert access == ["delivery-policy.json", "boards", "os.scandir", "board.json"]
+    assert access == SYNC_PROJECT_READS
     assert reply["proposals"] == [{"board": "default", "mode": "none"}]
     assert sync_reply(0, "--apply")["state"] == "applied"
-    status, reply, access = registered_policy_sync(native.manager, capsys, "--apply", read_only=True)
-    assert status == 0 and reply["state"] == "unchanged" and "delivery-policy.json" in access
+    status, reply, access = registered_policy_sync(native.manager, native.policy, capsys, "--apply", read_only=True)
+    assert status == 0 and reply["state"] == "unchanged" and access == SYNC_PROJECT_READS
     assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
 
 
@@ -800,7 +850,7 @@ def test_policy_sync_refuses_before_access(native, monkeypatch, tmp_path, capsys
     monkeypatch.setenv(signal_name, value)
     reply = sync_reply(1, "--apply")
     assert reply["state"] == "refused" and reply["error"] == code
-    assert registered_policy_sync(native.manager, capsys, "--apply", read_only=True) == (1, reply, [])
+    assert registered_policy_sync(native.manager, native.policy, capsys, "--apply", read_only=True) == (1, reply, [])
 
 
 def test_policy_sync_requires_the_exact_switch_and_refuses_explicit_profile(validation_file):
@@ -872,7 +922,7 @@ def test_policy_sync_refuses_unreliable_inventory(validation_file, tmp_path, dam
 
 
 @pytest.mark.parametrize("damage,code", [("link", "policy_path_fence"), ("hardlink", "policy_path_fence"),
-                                         ("xattr", "policy_protection_unsupported")])
+                                         ("special-mode", "policy_protection_unsupported")])
 def test_policy_sync_will_not_remove_existing_file_protections(validation_file, tmp_path, damage, code):
     raw = json.dumps(mixed_policy()).encode()
     validation_file.write_bytes(raw)
@@ -882,15 +932,70 @@ def test_policy_sync_will_not_remove_existing_file_protections(validation_file, 
         validation_file.symlink_to(target)
     elif damage == "hardlink":
         os.link(validation_file, target)
+        assert validation_file.lstat().st_nlink == 2
     else:
-        os.setxattr(validation_file, "user.delivery-test", b"protection")
+        validation_file.chmod(0o4640)
+        assert stat.S_IMODE(validation_file.lstat().st_mode) == 0o4640
     before = validation_file.lstat()
+    entries = set(validation_file.parent.iterdir())
     assert sync_reply(1, "--apply")["error"] == code
-    assert validation_file.read_bytes() == raw and validation_file.lstat().st_ino == before.st_ino
-    if damage == "xattr":
-        assert os.getxattr(validation_file, "user.delivery-test") == b"protection"
-    else:
+    assert_policy_file_preserved(validation_file, raw, before)
+    assert set(validation_file.parent.iterdir()) == entries
+    if damage != "special-mode":
         assert target.read_bytes() == raw
+
+
+def assert_policy_file_preserved(filename, raw, before):
+    after = filename.lstat()
+    assert os.path.samestat(after, before) and filename.read_bytes() == raw
+    assert (after.st_mode, after.st_uid, after.st_gid, after.st_nlink) == (
+        before.st_mode, before.st_uid, before.st_gid, before.st_nlink)
+
+
+def test_policy_sync_will_not_remove_policy_xattrs(native, monkeypatch, capsys):
+    filename = native.policy
+    raw = json.dumps(mixed_policy()).encode()
+    filename.write_bytes(raw)
+    filename.chmod(0o640)
+    attribute, value = "user.delivery-test", b"protection"
+    unsupported = None
+    try:
+        os.setxattr(filename, attribute, value)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+            raise
+        unsupported = exc.errno
+
+    before = filename.lstat()
+    entries = set(filename.parent.iterdir())
+    assert stat.S_IMODE(before.st_mode) == 0o640 and before.st_uid == os.geteuid() and before.st_nlink == 1
+    if unsupported is None:
+        assert os.getxattr(filename, attribute) == value
+        assert sync_reply(1, "--apply")["error"] == "policy_protection_unsupported"
+        assert os.getxattr(filename, attribute) == value
+    else:
+        assert_policy_xattr_signal(native, monkeypatch, capsys, before, attribute)
+        warnings.warn(f"Real policy xattr persistence not exercised (fixture setxattr errno {unsupported}); "
+                      "verified the descriptor-bound refusal instead.", RuntimeWarning)
+    assert_policy_file_preserved(filename, raw, before)
+    assert set(filename.parent.iterdir()) == entries
+
+
+def assert_policy_xattr_signal(native, monkeypatch, capsys, policy_info, attribute):
+    real_listxattr = os.listxattr
+    witnessed = []
+
+    def listxattr(path, *args, **kwargs):
+        if isinstance(path, int) and os.path.samestat(os.fstat(path), policy_info):
+            witnessed.append(path)
+            return [attribute]
+        return real_listxattr(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "listxattr", listxattr)
+        status, reply, access = registered_policy_sync(native.manager, native.policy, capsys, "--apply", read_only=True)
+    assert status == 1 and reply["error"] == "policy_protection_unsupported"
+    assert len(witnessed) == 1 and access == [("open", "."), ("open", "delivery-policy.json")]
 
 
 @pytest.mark.parametrize("size,registered,code", [(1048576, True, None),
@@ -973,7 +1078,7 @@ def test_policy_sync_enforces_commit_boundary(native, monkeypatch, capsys, fault
     with monkeypatch.context() as mp:
         mp.setattr(os, "fsync", before_commit)
         mp.setattr(os, "replace", publish)
-        status, reply, _ = registered_policy_sync(native.manager, capsys, "--apply")
+        status, reply, _ = registered_policy_sync(native.manager, native.policy, capsys, "--apply")
 
     assert set(native.policy.parent.iterdir()) == initial_files
     if fault in {"concurrent-apply", "directory-sync-failure"}:
