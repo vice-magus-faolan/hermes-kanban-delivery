@@ -25,6 +25,9 @@ def schema(name: str) -> dict:
 def setup_cli(parser) -> None:
     commands = parser.add_subparsers(dest="delivery_operation", required=True)
     commands.add_parser("policy-validate", help="Validate the entire shared v2 policy (operators only)")
+    sync = commands.add_parser("policy-sync", allow_abbrev=False,
+                               help="Preview missing board policies (operators only)")
+    sync.add_argument("--apply", action="store_true", help="Add missing entries to the existing policy")
     for operation in ("policy-check", "context"):
         command = commands.add_parser(operation)
         command.add_argument("--board")
@@ -49,6 +52,8 @@ def register(ctx) -> None:
     def cli(args) -> None:
         if args.delivery_operation == "policy-validate":
             result = queries.validate_policy(profile_override=explicit_profile_override())
+        elif args.delivery_operation == "policy-sync":
+            result = queries.sync_policy(profile_override=explicit_profile_override(), apply=args.apply)
         else:
             name = "delivery_policy_check" if args.delivery_operation == "policy-check" else "delivery_context"
             params = {"board": args.board} if args.board is not None else {}
@@ -59,5 +64,5 @@ def register(ctx) -> None:
         if not result["ok"]:
             raise SystemExit(1)
 
-    ctx.register_cli_command(name="delivery", help="Read-only native delivery observations",
+    ctx.register_cli_command(name="delivery", help="Native delivery observations and operator policy commands",
                              setup_fn=setup_cli, handler_fn=cli)

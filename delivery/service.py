@@ -70,6 +70,21 @@ class Queries:
         except Exception:
             return policy.validation_failure("unavailable", "document", "policy_validation_unavailable")
 
+    def sync_policy(self, *, profile_override: bool, apply: bool) -> dict:
+        from . import policy_sync
+
+        try:
+            home = self.operator_home(profile_override)
+            from hermes_cli.kanban_db import kanban_home
+
+            if kanban_home().resolve() != home:
+                raise QueryError("store_fence")
+        except QueryError as exc:
+            return policy_sync.failure("refused", str(exc))
+        except Exception:
+            return policy_sync.failure("refused", "policy_access_unavailable")
+        return policy_sync.run(home, apply=apply)
+
     def operator_home(self, profile_override: bool) -> Path:
         from agent.delegation_context import KANBAN_ENV_KEYS, is_dispatcher_owned_worker_context
         from hermes_cli.managed_scope import get_managed_dir
