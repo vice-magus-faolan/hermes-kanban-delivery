@@ -1253,15 +1253,19 @@ def test_review_session_evidence_is_separate_from_recorded_verdict(native, kind,
 
 
 @pytest.mark.parametrize("payload", [{}, {"session_id": ""}, {"session_id": "  "}, {"session_id": 7},
-                                     {"session_id": None}, "not-json", "[]", None, "oversized"],
+                                     {"session_id": None}, "not-json", "[]", None, "oversized", "nested"],
                          ids=["no-session", "blank", "spaces", "number", "null", "not-json", "array",
-                              "sql-null", "oversized"])
+                              "sql-null", "oversized", "nested"])
 def test_malformed_admission_does_not_hide_recorded_review(native, payload):
     review_with_session(native, "report", admitted=[SESSION])
     if isinstance(payload, dict):
         raw = json.dumps(payload)
     elif payload == "oversized":
         raw = json.dumps({"session_id": SESSION, "padding": "x" * 65536})
+    elif payload == "nested":
+        depth = 20000  # within the size cap, beyond the decoder's recursion limit
+        raw = json.dumps({"session_id": SESSION})[:-1] + ', "nested": ' + "[" * depth + "]" * depth + "}"
+        assert len(raw) <= 65536
     else:
         raw = payload
     native.conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='owner_admitted'",

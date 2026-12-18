@@ -182,7 +182,8 @@ def admissions(conn, task_id: str, run_id: int) -> list[dict | None]:
     """Owner admission payloads for exactly this task and run; two are enough to show ambiguity.
 
     Unlike lifecycle history, one damaged admission must not hide the recorded review:
-    an unreadable or oversized payload is returned as None (malformed evidence).
+    an unreadable, oversized or excessively nested payload is returned as None
+    (malformed evidence).
     """
     rows = conn.execute(
         "SELECT CASE WHEN length(payload)<=65536 THEN payload END AS payload,"
@@ -193,7 +194,7 @@ def admissions(conn, task_id: str, run_id: int) -> list[dict | None]:
     for row in rows:
         try:
             result.append(object_json(row["payload"]) if (row["payload_size"] or 0) <= 65536 else None)
-        except QueryError:
+        except (QueryError, RecursionError):
             result.append(None)
     return result
 
