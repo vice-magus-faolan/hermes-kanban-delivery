@@ -155,6 +155,46 @@ def validate_review(run: dict, handoff: dict | None, identity: dict | None,
         raise QueryError("review_artifact_mismatch")
 
 
+SESSION_STATES = (("malformed", ("worker_session_malformed", "admission_malformed")),
+                  ("ambiguous", ("admission_duplicate",)),
+                  ("missing", ("worker_session_missing", "admission_missing")))
+
+
+def session_id(value: object) -> str | None:
+    """A literal, nonblank session identifier; compared exactly and never emitted."""
+    literal = text(value)
+    return literal if literal and literal.strip() else None
+
+
+def admitted_session(admissions: list[dict | None]) -> tuple[str | None, str | None]:
+    if not admissions:
+        return None, "admission_missing"
+    if len(admissions) > 1:
+        return None, "admission_duplicate"
+    admitted = session_id(admissions[0].get("session_id")) if admissions[0] is not None else None
+    return admitted, None if admitted else "admission_malformed"
+
+
+def session_fact(metadata: dict, admissions: list[dict | None]) -> dict:
+    """Whether the verdict run's stamped worker session is the one admitted for that run.
+
+    Separate from the recorded review: absence is ``missing`` (for example a release
+    without owner admission), never a disagreement, and a match grants nothing.
+    """
+    claimed, worker = None, "worker_session_missing"
+    if "worker_session_id" in metadata:
+        claimed = session_id(metadata["worker_session_id"])
+        worker = None if claimed else "worker_session_malformed"
+    admitted, admission = admitted_session(admissions)
+    diagnostics = [code for code in (worker, admission) if code]
+    if not diagnostics:
+        if claimed == admitted:
+            return {"state": "matched"}
+        return {"state": "mismatched", "diagnostics": ["session_mismatch"]}
+    state = next(name for name, codes in SESSION_STATES if any(code in codes for code in diagnostics))
+    return {"state": state, "diagnostics": diagnostics}
+
+
 def project(task: dict, runs: list[dict], events: list[dict], policy: dict) -> dict:
     result = {"phase": "unknown", "actor": None, "run_id": None, "artifact": None,
               "artifact_run_id": None, "review": {"state": "unknown"}, "next_owner": None,

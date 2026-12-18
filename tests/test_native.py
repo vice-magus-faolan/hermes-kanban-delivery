@@ -1181,6 +1181,152 @@ def test_report_identity_and_no_file_read(native):
     assert view["review"]["state"] == "recorded"
 
 
+SESSION = "PRIVATE_SESSION_CANARY_reviewer"
+ABSENT = object()
+REPORT = [{"path": "/synthetic/reports/review.md", "sha256": "c" * 64}]
+HANDOFFS = {"git": {"commit": SHA}, "report": {"artifact_kind": "report", "artifacts": REPORT}}
+VERDICTS = {"git": {"approved": True, "review_outcome": "approved", "reviewed_commit": SHA},
+            "report": {"artifact_kind": "report", "reviewed_artifacts": REPORT,
+                       "approved": True, "review_outcome": "approved"}}
+IDENTITIES = {"git": {"kind": "git", "commit": SHA}, "report": {"kind": "report", "artifacts": REPORT}}
+
+
+def admit(native, session=SESSION, *, task=None, run_id=None, payload=None):
+    """Owner admission through the native event producer the session owner uses."""
+    if payload is None:
+        payload = {"db": "/synthetic/owner/state.db", "session_id": session,
+                   "request_id": "PRIVATE_REQUEST_CANARY", "pid": 1, "birth": 1.0}
+    with native.kb.write_txn(native.conn):
+        native.kb._append_event(native.conn, task or native.task, "owner_admitted", payload,
+                                run_id=native.run if run_id is None else run_id)
+
+
+def review_with_session(native, kind, worker_session=SESSION, admitted=(SESSION,), reviewer="reviewer"):
+    native.claim()
+    native.handoff(dict(HANDOFFS[kind]), reviewer=reviewer)
+    native.claim(review=True)
+    for session in admitted:
+        admit(native, session)
+    verdict = dict(VERDICTS[kind])
+    if worker_session is not ABSENT:
+        verdict["worker_session_id"] = worker_session  # the key native workers stamp
+    native.complete(verdict)
+    return native.run
+
+
+@pytest.mark.parametrize("kind", ["git", "report"])
+@pytest.mark.parametrize("worker_session,admitted,expected", [
+    (SESSION, [SESSION], {"state": "matched"}),
+    (SESSION, [SESSION + "_other"], {"state": "mismatched", "diagnostics": ["session_mismatch"]}),
+    (SESSION + " ", [SESSION], {"state": "mismatched", "diagnostics": ["session_mismatch"]}),
+    (SESSION.replace("reviewer", "REVIEWER"), [SESSION],
+     {"state": "mismatched", "diagnostics": ["session_mismatch"]}),
+    (ABSENT, [SESSION], {"state": "missing", "diagnostics": ["worker_session_missing"]}),
+    # A release without owner admission: still a usable recorded review, binding unproven.
+    (SESSION, [], {"state": "missing", "diagnostics": ["admission_missing"]}),
+    (ABSENT, [], {"state": "missing", "diagnostics": ["worker_session_missing", "admission_missing"]}),
+    (SESSION, [SESSION, SESSION], {"state": "ambiguous", "diagnostics": ["admission_duplicate"]}),
+    (SESSION, [SESSION, SESSION + "_other"], {"state": "ambiguous", "diagnostics": ["admission_duplicate"]}),
+    ("", [SESSION], {"state": "malformed", "diagnostics": ["worker_session_malformed"]}),
+    ("   ", [SESSION], {"state": "malformed", "diagnostics": ["worker_session_malformed"]}),
+    ("PRIVATE_SESSION\n", [SESSION], {"state": "malformed", "diagnostics": ["worker_session_malformed"]}),
+    (None, [SESSION], {"state": "malformed", "diagnostics": ["worker_session_malformed"]}),
+    (7, [], {"state": "malformed", "diagnostics": ["worker_session_malformed", "admission_missing"]}),
+    ("", [SESSION, SESSION], {"state": "malformed",
+                              "diagnostics": ["worker_session_malformed", "admission_duplicate"]}),
+], ids=["matched", "different", "whitespace", "case", "no-worker-session", "no-admission", "neither",
+        "duplicate", "conflicting-duplicate", "blank", "spaces", "control", "null", "non-string",
+        "blank-and-duplicate"])
+def test_review_session_evidence_is_separate_from_recorded_verdict(native, kind, worker_session,
+                                                                   admitted, expected):
+    run_id = review_with_session(native, kind, worker_session, admitted)
+    native.conn.close()
+    result = native.query()
+    review = result["context"]["review"]
+    # The recorded verdict is unchanged by session evidence; session never grants anything.
+    assert review == {"state": "recorded", "run_id": run_id, "reviewer": "reviewer",
+                      "artifact": IDENTITIES[kind], "effect_clearance": "not_established",
+                      "session": expected}
+    assert result["context"]["artifact"] == IDENTITIES[kind]
+    assert result["authority"] == "observation_only" and result["effect_clearance"] == "not_established"
+    assert native.public_cli() == result
+
+
+@pytest.mark.parametrize("payload", [{}, {"session_id": ""}, {"session_id": "  "}, {"session_id": 7},
+                                     {"session_id": None}, "not-json", "[]", None, "oversized"],
+                         ids=["no-session", "blank", "spaces", "number", "null", "not-json", "array",
+                              "sql-null", "oversized"])
+def test_malformed_admission_does_not_hide_recorded_review(native, payload):
+    review_with_session(native, "report", admitted=[SESSION])
+    if isinstance(payload, dict):
+        raw = json.dumps(payload)
+    elif payload == "oversized":
+        raw = json.dumps({"session_id": SESSION, "padding": "x" * 65536})
+    else:
+        raw = payload
+    native.conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='owner_admitted'",
+                        (raw, native.task))
+    native.conn.commit()
+    native.conn.close()
+    review = native.query()["context"]["review"]
+    assert review["state"] == "recorded"
+    assert review["session"] == {"state": "malformed", "diagnostics": ["admission_malformed"]}
+
+
+@pytest.mark.parametrize("elsewhere", ["builder_run", "foreign_task", "task_scoped"])
+def test_admission_from_another_run_or_task_never_binds(native, elsewhere):
+    native.claim()
+    builder_run = native.run
+    if elsewhere == "builder_run":
+        admit(native)  # a genuine admission, but for the handoff run
+    native.handoff(dict(HANDOFFS["git"]))
+    native.claim(review=True)
+    if elsewhere == "foreign_task":
+        admit(native, task=native.foreign)  # same run number on a different task
+    elif elsewhere == "task_scoped":
+        with native.kb.write_txn(native.conn):
+            native.kb._append_event(native.conn, native.task, "owner_admitted", {"session_id": SESSION})
+    native.complete({**VERDICTS["git"], "worker_session_id": SESSION})
+    assert native.run != builder_run
+    native.conn.close()
+    review = native.query()["context"]["review"]
+    assert review["state"] == "recorded"
+    assert review["session"] == {"state": "missing", "diagnostics": ["admission_missing"]}
+
+
+@pytest.mark.parametrize("kind", ["git", "report"])
+@pytest.mark.parametrize("case,state,diagnostic", [
+    ("self_review", "invalid", "review_not_independent"),
+    ("unauthorized", "invalid", "reviewer_unauthorized"),
+    ("not_explicit", "unknown", "explicit_review_missing"),
+    ("wrong_artifact", "invalid", "review_artifact_mismatch"),
+    ("mixed_verdict", "invalid", "artifact_identity_mixed"),
+])
+def test_matching_session_never_upgrades_unrecorded_review(native, kind, case, state, diagnostic):
+    reviewer = {"self_review": "builder", "unauthorized": "outsider"}.get(case, "reviewer")
+    native.claim()
+    native.handoff(dict(HANDOFFS[kind]), reviewer=reviewer)
+    native.claim(review=True)
+    admit(native)
+    verdict = {**VERDICTS[kind], "worker_session_id": SESSION}
+    if case == "not_explicit":
+        verdict.pop("review_outcome")
+    elif case == "wrong_artifact" and kind == "git":
+        verdict["reviewed_commit"] = OTHER
+    elif case == "wrong_artifact":
+        verdict["reviewed_artifacts"] = [{"path": "/synthetic/reports/review.md", "sha256": "d" * 64}]
+    elif case == "mixed_verdict" and kind == "git":
+        verdict["reviewed_artifacts"] = REPORT
+    elif case == "mixed_verdict":
+        verdict["reviewed_commit"] = SHA
+    native.complete(verdict)
+    native.conn.close()
+    result = native.query()
+    review = result["context"]["review"]
+    assert review == {"state": state, "diagnostics": [diagnostic]}
+    assert native.public_cli() == result
+
+
 @pytest.mark.parametrize("metadata", [{}, {"commit": "A" * 40}, {"commit": SHA + " "},
                                        {"artifact_kind": "report", "commit": SHA, "artifacts": []},
                                        {"artifact_kind": "report", "artifacts": []}])
@@ -1277,7 +1423,9 @@ def test_registered_query_has_no_effect_attempts(native):
     native.claim()
     native.handoff()
     native.claim(review=True)
-    native.complete()
+    admit(native)  # include the bounded admission read in the audited path
+    native.complete({"approved": True, "review_outcome": "approved", "reviewed_commit": SHA,
+                     "worker_session_id": SESSION})
     filename = Path(native.conn.execute("PRAGMA database_list").fetchone()[2])
     committed = tuple(native.conn.iterdump())
     native.conn.close()
@@ -1290,6 +1438,7 @@ def test_registered_query_has_no_effect_attempts(native):
     finally:
         AUDIT.reset(token)
     assert result["ok"] and result["context"]["review"]["state"] == "recorded" and policy["ok"]
+    assert result["context"]["review"]["session"] == {"state": "matched"}
     assert attempted == []
     after = file_bytes(native.home)
     assert non_database_files(after, native.home, filename) == non_database_files(before, native.home, filename)

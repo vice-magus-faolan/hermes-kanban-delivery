@@ -166,4 +166,11 @@ def read_context(filename: Path, task_id: str, run_id: int | None, selected_poli
         except QueryError as exc:
             return {"phase": "unknown", "artifact": None, "review": {"state": "unknown"},
                     "diagnostics": [str(exc)]}
-        return context.project(task, runs, events, selected_policy)
+        view = context.project(task, runs, events, selected_policy)
+        review = view["review"]
+        if review["state"] == "recorded":
+            # Same snapshot; only the verdict run's own admission can bind its session.
+            verdict, = (run for run in runs if run["id"] == review["run_id"])
+            review["session"] = context.session_fact(
+                verdict["metadata"], store.admissions(conn, task_id, verdict["id"]))
+        return view

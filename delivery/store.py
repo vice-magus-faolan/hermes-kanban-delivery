@@ -178,6 +178,26 @@ def history(conn, task_id: str) -> tuple[list[dict], list[dict]]:
     return decode_rows(runs, "metadata"), decode_rows(events, "payload")
 
 
+def admissions(conn, task_id: str, run_id: int) -> list[dict | None]:
+    """Owner admission payloads for exactly this task and run; two are enough to show ambiguity.
+
+    Unlike lifecycle history, one damaged admission must not hide the recorded review:
+    an unreadable or oversized payload is returned as None (malformed evidence).
+    """
+    rows = conn.execute(
+        "SELECT CASE WHEN length(payload)<=65536 THEN payload END AS payload,"
+        "length(payload) AS payload_size FROM task_events WHERE task_id=? AND run_id=? "
+        "AND kind='owner_admitted' ORDER BY id LIMIT 2", (task_id, run_id),
+    ).fetchall()
+    result = []
+    for row in rows:
+        try:
+            result.append(object_json(row["payload"]) if (row["payload_size"] or 0) <= 65536 else None)
+        except QueryError:
+            result.append(None)
+    return result
+
+
 def decode_rows(rows: list, field: str) -> list[dict]:
     result = []
     for row in rows:
