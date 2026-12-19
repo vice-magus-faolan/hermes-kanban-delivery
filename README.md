@@ -60,12 +60,15 @@ files or force a journal change to make an observation succeed.
 ## Install and query
 
 This is a native directory plugin with no third-party Python runtime dependencies.
-The test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1, v0.23.3 and
-v0.23.6 on Linux x86-64. The pinned first-use check below is for v0.23.6;
-the older targets test admission and queries from the installed directory.
-Other releases and architectures are not verified.
+The test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6
+and v1.0.7 on Linux x86-64. The pinned first-use check below is for v0.23.6 and
+v1.0.7; the older targets test admission and queries from the installed
+directory. Other releases and architectures are not verified. The manifest's
+`requires_hermes` refuses v1.0.0 through v1.0.6 and anything after v1.0.7; the
+native gate can't express a union of ranges, so it still admits untested
+releases between v0.22.2 and v0.23.6.
 
-### First use on stock Hermes v0.23.6
+### First use on stock Hermes v0.23.6 or v1.0.7
 
 Run as the board database owner, without `sudo`. Use the same Hermes profile for
 installation and queries. The CLI requires normal in-process plugin loading (the
@@ -73,9 +76,11 @@ stock default); Hermes plugin-host isolation does not expose plugin CLI commands
 Do not relax a profile's isolation to make the commands appear.
 
 For a new installation, choose a trusted full commit SHA. This example pins an
-older delivered revision for the two selected-board queries. For whole-policy
-validation or synchronization, choose a trusted revision that includes the
-respective command. Review the source before enabling it:
+older delivered revision for the two selected-board queries on v0.23.6. Its
+manifest excludes 1.x, so on v1.0.7 choose a trusted revision whose
+`plugin.yaml` admits v1.0.7. For whole-policy validation or synchronization,
+choose a trusted revision that includes the respective command. Review the
+source before enabling it:
 
 ```sh
 hermes plugins install vice-magus-faolan/hermes-kanban-delivery \
@@ -88,8 +93,11 @@ Check that the fresh listing shows `kanban-delivery` enabled at the expected
 not prove activation. On stock v0.23.6 the separate `--no-enable` install
 succeeded in isolated checks, but the later `plugins enable` refused with
 `SelectionRaced` (configuration digest mismatch). This is not a fix for that
-two-command path. If admission refuses, stop; don't force installation or edit
-the plugin selection by hand. CI uses the same one-command installer with a
+two-command path, which was not exercised on v1.0.7. If admission refuses,
+stop; don't force installation or edit the plugin selection by hand. On
+v1.0.7 the combined command can pause at `Waiting for the default plugin
+install to finish…` (about 100 seconds in isolated checks) before it reports
+the plugin enabled. CI uses the same one-command installer with a
 local Git source containing the candidate's packaged bytes, then runs fresh
 queries with networking disabled.
 
@@ -381,7 +389,7 @@ literally and are never returned.
 | `missing` | Evidence was not recorded: no worker session stamp, or no admission (for example a Hermes release or path without owner admission). | `worker_session_missing`, `admission_missing` |
 | `mismatched` | Both exist and disagree. | `session_mismatch` |
 | `ambiguous` | More than one admission for the verdict run. | `admission_duplicate` |
-| `malformed` | A blank, non-string or control-character session, or an unreadable admission. | `worker_session_malformed`, `admission_malformed` |
+| `malformed` | A blank, non-string, control-character or over-512-character session, or an unreadable admission. | `worker_session_malformed`, `admission_malformed` |
 
 An admission is unreadable when its payload is not a JSON object, is longer than
 65,536 characters, has no valid `session_id`, or nests arrays and objects more
@@ -396,9 +404,12 @@ a damaged admission beside a second one, in either order, is `malformed` with
 `ambiguous`. `missing` does not withdraw the recorded review: older stores remain
 usable, but binding is unproven. `matched` adds no authority and does not
 establish who acted outside native records; `effect_clearance` remains
-`not_established`. Read cost is one task- and run-scoped query of at most two
-admission rows, in event order, in the same snapshot; later admissions are not
-read.
+`not_established`. A stored match does not prove who supplied the value: on
+the tested releases, the stock worker tool stamps its own session only for its
+own task, and other native completion paths store a caller-supplied
+`worker_session_id` as given. Read cost is one task- and run-scoped query of at
+most two admission rows, in event order, in the same snapshot; later admissions
+are not read.
 
 Session evidence is optional and never displaces the verdict. If adding
 `session` would push a reply over the 32,768-byte response cap, `session` is
