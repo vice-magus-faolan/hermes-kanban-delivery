@@ -11,6 +11,20 @@ from . import context, policy, store
 from .values import QueryError
 
 OPERATIONS = {"delivery_policy_check": {"board"}, "delivery_context": {"board", "task_id"}}
+RESPONSE_LIMIT = 32768
+
+
+def encoded_size(result: dict) -> int:
+    return len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+
+def bounded(result: dict) -> dict:
+    """Keep the response cap; optional session evidence never displaces a verdict that fits without it."""
+    if encoded_size(result) > RESPONSE_LIMIT:
+        result.get("context", {}).get("review", {}).pop("session", None)
+        if encoded_size(result) > RESPONSE_LIMIT:
+            raise QueryError("response_limit")
+    return result
 
 
 class Queries:
@@ -21,10 +35,7 @@ class Queries:
 
     def query(self, name: str, params: object) -> dict:
         try:
-            result = self._query(name, params)
-            if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 32768:
-                raise QueryError("response_limit")
-            return result
+            return bounded(self._query(name, params))
         except QueryError as exc:
             return {"ok": False, "error": str(exc)}
         except (OSError, sqlite3.Error):
@@ -166,4 +177,11 @@ def read_context(filename: Path, task_id: str, run_id: int | None, selected_poli
         except QueryError as exc:
             return {"phase": "unknown", "artifact": None, "review": {"state": "unknown"},
                     "diagnostics": [str(exc)]}
-        return context.project(task, runs, events, selected_policy)
+        view = context.project(task, runs, events, selected_policy)
+        review = view["review"]
+        if review["state"] == "recorded":
+            # Same snapshot; only the verdict run's own admission can bind its session.
+            verdict, = (run for run in runs if run["id"] == review["run_id"])
+            review["session"] = context.session_fact(
+                verdict["metadata"], store.admissions(conn, task_id, verdict["id"]))
+        return view

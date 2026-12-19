@@ -317,6 +317,96 @@ publish, merge, deploy or continue after a stop. Every successful response says
 categorical effect restrictions are in `policy.config.effects`; unstructured
 restrictions and follow-up instructions in prose are intentionally not interpreted.
 
+### Recording a reviewable Git or report handoff
+
+Use the native Kanban tools; no separate recorder is involved. The builder hands
+off with `kanban_request_review` naming an independent reviewer profile that the
+board policy lists in `review.allowed_profiles`. The reviewer, claimed natively
+from the review column, records the verdict with `kanban_complete`. Both sides
+declare the same artifact type. For Git, use the full lowercase 40-character SHA:
+
+```json
+{"commit": "<full commit SHA>"}
+{"approved": true, "review_outcome": "approved", "reviewed_commit": "<same full SHA>"}
+```
+
+The first line is the builder's handoff `metadata`, the second the reviewer's
+completion `metadata`. For a report, declare `artifact_kind: report` on **both**
+sides and repeat the exact identities (at most 16; absolute paths; SHA-256 in
+lowercase hex):
+
+```json
+{"artifact_kind": "report", "artifacts": [{"path": "/reports/review.md", "sha256": "<64 hex>"}]}
+{"artifact_kind": "report", "approved": true, "review_outcome": "approved",
+ "reviewed_artifacts": [{"path": "/reports/review.md", "sha256": "<same 64 hex>"}]}
+```
+
+Queries compare report identities literally; they never open, fetch or hash the
+files. With these handoffs, `hermes delivery context --board <slug> --task-id <id>`
+and the `delivery_context` tool give the same reply, for example:
+
+```json
+"review": {
+  "state": "recorded", "run_id": 42, "reviewer": "reviewer",
+  "artifact": {"kind": "report", "artifacts": [{"path": "/reports/review.md", "sha256": "…"}]},
+  "effect_clearance": "not_established",
+  "session": {"state": "matched"}
+}
+```
+
+`recorded` applies to the latest valid handoff. Each of these is not a recorded
+review: `approved` other than JSON `true` or a missing `review_outcome:
+"approved"` (`unknown`, `explicit_review_missing`); a reviewed commit or report
+digest differing from the handoff (`review_artifact_mismatch`); a builder
+reviewing its own handoff (`review_not_independent`); a reviewer outside the
+board's list (`reviewer_unauthorized`); nonempty `blocking_findings`
+(`review_contradictory`); Git and report fields mixed in the verdict
+(`artifact_identity_mixed`) or the handoff (the context reports that code and
+the review `review_handoff_missing`); and an approval naming an earlier artifact
+after a newer handoff. Those replies have `state: invalid` or `unknown` and no
+`session`.
+
+### Review session evidence
+
+`review.session` appears only with `review.state: recorded`. It reports whether
+the verdict run's native `worker_session_id` (stamped by stock workers in
+completion metadata) equals the session in that run's `owner_admitted` event.
+Only an admission for the same task and the same run counts; an admission for
+the handoff run, another task or no run never binds. Identifiers are compared
+literally and are never returned.
+
+| `session.state` | Meaning | Diagnostics |
+| --- | --- | --- |
+| `matched` | A nonblank worker session and exactly one admission for the run agree. | none |
+| `missing` | Evidence was not recorded: no worker session stamp, or no admission (for example a Hermes release or path without owner admission). | `worker_session_missing`, `admission_missing` |
+| `mismatched` | Both exist and disagree. | `session_mismatch` |
+| `ambiguous` | More than one admission for the verdict run. | `admission_duplicate` |
+| `malformed` | A blank, non-string or control-character session, or an unreadable admission. | `worker_session_malformed`, `admission_malformed` |
+
+An admission is unreadable when its payload is not a JSON object, is longer than
+65,536 characters, has no valid `session_id`, or nests arrays and objects more
+than 32 levels deep (the payload object itself is level 1). Depth is counted on
+the raw text before decoding, ignoring brackets inside strings, so the result
+does not depend on the Python version, recursion limit or stack size.
+
+If several apply, the state follows that order of precedence: `malformed`, then
+`ambiguous`, then `missing`; all applicable diagnostics are listed. For example,
+a damaged admission beside a second one, in either order, is `malformed` with
+`admission_malformed` and `admission_duplicate`; two readable admissions are
+`ambiguous`. `missing` does not withdraw the recorded review: older stores remain
+usable, but binding is unproven. `matched` adds no authority and does not
+establish who acted outside native records; `effect_clearance` remains
+`not_established`. Read cost is one task- and run-scoped query of at most two
+admission rows, in event order, in the same snapshot; later admissions are not
+read.
+
+Session evidence is optional and never displaces the verdict. If adding
+`session` would push a reply over the 32,768-byte response cap, `session` is
+omitted and the recorded review is returned unchanged, with complete artifact
+identities. A `recorded` review without `session` therefore means the evidence
+did not fit. A reply that exceeds the cap even without `session` is still
+`response_limit`.
+
 Reads use the native shared board root, not another profile's private stores.
 For an additional profile-local narrowing, configure plugin setting
 `allowed_boards` as a list of literal slugs; absent means the ordinary shared
