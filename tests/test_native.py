@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import contextvars
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 import errno
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,28 @@ def cli(*args, check=True):
     if check:
         assert completed.returncode == 0, completed.stdout + completed.stderr
     return completed
+
+
+def delivery_output(*args, status, manager=None, global_flags=()):
+    """Use the installed parser and handler for cases that don't need a new process."""
+    if manager is None:
+        result = cli(*global_flags, "delivery", *args, check=False)
+        assert result.returncode == status, result.stdout + result.stderr
+        return result.stdout, result.stderr
+
+    assert not global_flags  # Hermes itself handles profile selection.
+    command = manager._cli_commands["delivery"]
+    parser = argparse.ArgumentParser()
+    command["setup_fn"](parser)
+    out, err = StringIO(), StringIO()
+    code = 0
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            command["handler_fn"](parser.parse_args(args))
+        except SystemExit as exc:
+            code = exc.code
+    assert code == status, out.getvalue() + err.getvalue()
+    return out.getvalue(), err.getvalue()
 
 
 @pytest.fixture(scope="session")
@@ -195,9 +218,11 @@ class Native:
         assert len(raw.encode()) < 32768
         return result
 
-    def public_cli(self):
-        result = cli("delivery", "context", "--board", self.board, "--task-id", self.task)
-        return json.loads(result.stdout)
+    def public_cli(self, status=0):
+        out, err = delivery_output("context", "--board", self.board, "--task-id", self.task,
+                                   manager=self.manager, status=status)
+        assert "PRIVATE_" not in out + err
+        return json.loads(out)
 
 
 @pytest.fixture
@@ -216,6 +241,20 @@ def native(tmp_path, monkeypatch, installed):
     yield instance
     instance.conn.close()
     manager.unload()
+
+
+@pytest.fixture
+def stable_profile(native):
+    # Stock 1.0.7 drops the fresh-file digest from its cache key after two
+    # seconds. Crossing that boundary re-enters Hermes' config backup code
+    # even for identical bytes. Keep digest checking active for the audit.
+    # No plugin query is primed and the audit still rejects every mkdir.
+    if os.environ["DELIVERY_EXPECTED_HERMES"] == "v1.0.7":
+        from hermes_cli.config import load_config
+        config = native.home / "config.yaml"
+        stamp = config.stat().st_ctime + 3600
+        os.utime(config, (stamp, stamp))
+        load_config()
 
 
 def pin(native, monkeypatch, actor):
@@ -382,14 +421,19 @@ def test_policy_states(native, config, state):
     pytest.param({"transport": "ssh", "ssh": {"host": "example.invalid", "user": "-synthetic", "port": 2222}},
                  "ssh_invalid", id="ssh-leading-dash-user"),
 ])
-def test_policy_invariants(native, change, diagnostic):
-    config = git_policy()
-    config.update(change)
-    native.write_policy(config)
+def test_policy_invariants(change, diagnostic):
+    # Field-level permutations need no task, SQLite store, or plugin discovery.
+    from delivery.policy import board_config, QueryError
+    with pytest.raises(QueryError, match=f"^{diagnostic}$"):
+        board_config({**git_policy(), **change})
+
+
+def test_invalid_integration_reaches_both_tools(native):
+    native.write_policy({**git_policy(), "local_target_integration": None})
     for name in ("delivery_policy_check", "delivery_context"):
         result = native.query(name)
-        assert result["ok"] is True, result
-        assert result["policy"] == {"state": "invalid", "diagnostics": [diagnostic]}
+        assert result["ok"] is True
+        assert result["policy"] == {"state": "invalid", "diagnostics": ["local_target_integration_invalid"]}
 
 
 def test_missing_malformed_and_unselected_policy(native):
@@ -414,6 +458,18 @@ def validation_file(installed, tmp_path, monkeypatch):
     return folder / "delivery-policy.json"
 
 
+@pytest.fixture
+def operator(validation_file):
+    """Discover the installed command once per isolated operator home."""
+    from hermes_cli.plugins import PluginManager
+    manager = PluginManager()
+    try:
+        manager.discover_and_load()
+        yield manager
+    finally:
+        manager.unload()
+
+
 def mixed_policy():
     return {"policy_version": 2,
             "boards": {"project": git_policy(), "remote-build": git_policy("ssh"),
@@ -423,15 +479,14 @@ def mixed_policy():
             "local_source_roots": ["/PRIVATE_EXTENSION_CANARY"]}
 
 
-def whole_policy_reply(status, *global_flags):
-    completed = cli(*global_flags, "delivery", "policy-validate", check=False)
-    assert completed.returncode == status, completed.stdout + completed.stderr
-    assert len(completed.stdout.encode("utf-8")) <= 32768
-    output = completed.stdout + completed.stderr
+def whole_policy_reply(status, *global_flags, manager=None):
+    out, err = delivery_output("policy-validate", status=status, manager=manager, global_flags=global_flags)
+    assert len(out.encode("utf-8")) <= 32768
+    output = out + err
     assert not any(value in output for value in ("PRIVATE_", "/synthetic/", "refs/heads/",
                                                   "example.invalid", "default-reviewer",
                                                   "delivery-policy.json", "Traceback"))
-    reply = json.loads(completed.stdout)
+    reply = json.loads(out)
     assert reply["ok"] is (status == 0)
     assert reply["authority"] == "observation_only" and reply["effect_clearance"] == "not_established"
     return reply
@@ -460,7 +515,7 @@ def test_policy_validate_rejects_bad_siblings_without_breaking_selected_queries(
     doc["boards"]["bad-ref"] = dict(git_policy(), integration_target_ref="PRIVATE_REF_CANARY")
     raw = json.dumps(doc).encode()
     native.policy.write_bytes(raw)
-    reply = whole_policy_reply(1)
+    reply = whole_policy_reply(1, manager=native.manager)
     assert reply["state"] == "invalid" and reply["boards_checked"] == 7
     assert reply["diagnostics"] == [
         {"location": "boards[2]", "board": "remote-build", "code": "ssh_invalid"},
@@ -469,9 +524,7 @@ def test_policy_validate_rejects_bad_siblings_without_breaking_selected_queries(
         {"location": "boards[7]", "board": "bad-ref", "code": "integration_target_ref_invalid"},
     ]
     assert reply["omitted_diagnostics"] == 0
-    selected = json.loads(cli("delivery", "policy-check", "--board", native.board).stdout)
-    context = native.public_cli()
-    assert selected == native.query("delivery_policy_check") and context == native.query()
+    selected, _, context, _ = public_policy_replies(native)
     assert selected["policy"] == context["policy"] and selected["policy"]["state"] == "valid"
     assert context["task_id"] == native.task and context["context"]["run_id"] == run
     assert context["context"]["phase"] == "builder" and native.policy.read_bytes() == raw
@@ -494,12 +547,10 @@ def spliced_policy(project: str, *, boards: str = FOREIGN_ENTRY, envelope: str =
 
 def public_policy_replies(native) -> list[dict]:
     """The same selected policy through both registered tools and both CLI commands."""
-    selected = cli("delivery", "policy-check", "--board", native.board)
-    assert "PRIVATE_" not in selected.stdout + selected.stderr
-    context = cli("delivery", "context", "--board", native.board, "--task-id", native.task)
-    assert "PRIVATE_" not in context.stdout + context.stderr
-    replies = [native.query("delivery_policy_check"), json.loads(selected.stdout)]
-    contexts = [native.query(), json.loads(context.stdout)]
+    out, err = delivery_output("policy-check", "--board", native.board, status=0, manager=native.manager)
+    assert "PRIVATE_" not in out + err
+    replies = [native.query("delivery_policy_check"), json.loads(out)]
+    contexts = [native.query(), native.public_cli()]
     assert replies[0] == replies[1] and contexts[0] == contexts[1]
     assert contexts[0]["policy"] == replies[0]["policy"]
     return [*replies, *contexts]
@@ -534,7 +585,7 @@ def test_selected_queries_refuse_ambiguity_affecting_the_board(native, raw):
     # Accessible native task facts survive the policy refusal.
     assert replies[2]["context"]["phase"] == "builder" and replies[2]["context"]["run_id"] == run
     # The whole-document check reports the same ambiguity.
-    reply = whole_policy_reply(1)
+    reply = whole_policy_reply(1, manager=native.manager)
     assert reply["boards_checked"] is None
     assert reply["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
     assert native.policy.read_bytes() == raw
@@ -557,7 +608,7 @@ def test_ambiguity_confined_elsewhere_does_not_control_selection(native, raw):
     native.policy.write_bytes(raw)
     assert all(reply["policy"] == clean for reply in public_policy_replies(native))
     # Whole-document validation stays strict about the same bytes.
-    assert whole_policy_reply(1)["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
+    assert whole_policy_reply(1, manager=native.manager)["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
 
 
 @pytest.mark.parametrize("declared", ["omitted", False, True])
@@ -592,10 +643,10 @@ def test_restricted_instance_sees_only_permitted_ambiguity(native):
     assert all(reply["policy"] == DUPLICATE_POLICY for reply in public_policy_replies(native))
     fenced = {"ok": False, "error": "profile_board_fence"}
     assert native.query("delivery_policy_check", board="foreign") == fenced
-    outside = cli("delivery", "policy-check", "--board", "foreign", check=False)
-    assert outside.returncode == 1 and json.loads(outside.stdout) == fenced
+    outside, err = delivery_output("policy-check", "--board", "foreign", status=1, manager=native.manager)
+    assert json.loads(outside) == fenced and "PRIVATE_" not in err
     # A restricted instance still cannot run the whole-document check.
-    assert whole_policy_reply(1)["diagnostics"] == [{"location": "access", "code": "profile_board_fence"}]
+    assert whole_policy_reply(1, manager=native.manager)["diagnostics"] == [{"location": "access", "code": "profile_board_fence"}]
 
 
 @pytest.mark.parametrize("raw,code,location", [
@@ -608,10 +659,10 @@ def test_restricted_instance_sees_only_permitted_ambiguity(native):
     (b'{"policy_version":2,"boards":[]}', "policy_boards_invalid", "boards"),
     (b'{"policy_version":2,"boards":{},"extra":NaN}', "policy_malformed", "document"),
 ])
-def test_policy_validate_document_failure(validation_file, raw, code, location):
+def test_policy_validate_document_failure(operator, validation_file, raw, code, location):
     if raw is not None:
         validation_file.write_bytes(raw)
-    reply = whole_policy_reply(1)
+    reply = whole_policy_reply(1, manager=operator)
     assert reply["state"] == ("missing" if raw is None else "invalid")
     assert reply["diagnostics"] == [{"location": location, "code": code}]
     assert reply["boards_checked"] is None and reply["omitted_diagnostics"] == 0
@@ -621,7 +672,7 @@ def test_policy_validate_document_failure(validation_file, raw, code, location):
 @pytest.mark.parametrize("kind,code", [("fifo", "policy_not_regular"), ("directory", "policy_not_regular"),
                                        ("unreadable", "policy_unreadable"), ("link", "policy_path_fence"),
                                        ("nesting", "policy_nesting_limit")])
-def test_policy_validate_file_fences_and_failures(validation_file, kind, code):
+def test_policy_validate_file_fences_and_failures(operator, validation_file, kind, code):
     if kind == "fifo":
         os.mkfifo(validation_file)
     elif kind == "directory":
@@ -638,7 +689,7 @@ def test_policy_validate_file_fences_and_failures(validation_file, kind, code):
         validation_file.write_bytes(b"[" * 250_000 + b"]" * 250_000)
     mode = validation_file.lstat().st_mode
     try:
-        reply = whole_policy_reply(1)
+        reply = whole_policy_reply(1, manager=operator)
         assert reply["state"] == ("refused" if kind == "link" else "invalid")
         assert reply["diagnostics"] == [{"location": "document", "code": code}]
         assert reply["boards_checked"] is None
@@ -649,21 +700,21 @@ def test_policy_validate_file_fences_and_failures(validation_file, kind, code):
 
 
 @pytest.mark.parametrize("size", [1048576, 1048577])
-def test_policy_validate_file_byte_limit(validation_file, size):
+def test_policy_validate_file_byte_limit(operator, validation_file, size):
     raw = json.dumps(dict(mixed_policy(), padding="é"), ensure_ascii=False).encode()
     raw += b" " * (size - len(raw))
     validation_file.write_bytes(raw)
-    reply = whole_policy_reply(0 if size == 1048576 else 1)
+    reply = whole_policy_reply(0 if size == 1048576 else 1, manager=operator)
     assert reply["diagnostics"] == ([] if size == 1048576 else
                                     [{"location": "document", "code": "policy_size_limit"}])
 
 
-def test_policy_validate_caps_diagnostics_without_hiding_failure_totals(validation_file):
+def test_policy_validate_caps_diagnostics_without_hiding_failure_totals(operator, validation_file):
     keys = [f"{i:03}" + "a" * 125 for i in range(129)]
     boards = dict.fromkeys(keys, {"mode": "git", "repository": "/PRIVATE_REPO_CANARY"})
     boards["valid-after-cap"] = {"mode": "none"}
     validation_file.write_text(json.dumps({"policy_version": 2, "boards": boards}))
-    reply = whole_policy_reply(1)
+    reply = whole_policy_reply(1, manager=operator)
     assert reply["boards_checked"] == 130 and reply["omitted_diagnostics"] == 1
     assert reply["diagnostics"] == [{"location": f"boards[{i}]", "board": key,
                                      "code": "source_policy_invalid"}
@@ -803,7 +854,7 @@ def test_policy_validate_refuses_before_policy_read(native, monkeypatch, tmp_pat
         monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
     else:
         monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "PRIVATE_ROOT_CANARY"))
-    reply = whole_policy_reply(1)
+    reply = whole_policy_reply(1, manager=native.manager)
     assert reply["state"] == "refused" and reply["boards_checked"] is None
     assert reply["diagnostics"] == [{"location": "access", "code": code}]
     status, audited, observed = registered_policy_validation(native.manager, native.policy, capsys)
@@ -849,14 +900,13 @@ def test_policy_validate_has_no_runtime_selector(validation_file):
     assert reply["diagnostics"] == [{"location": "access", "code": "profile_fence"}]
 
 
-def sync_reply(status=0, *flags, global_flags=()):
-    completed = cli(*global_flags, "delivery", "policy-sync", *flags, check=False)
-    assert completed.returncode == status, completed.stdout + completed.stderr
-    assert len(completed.stdout.encode("utf-8")) <= 32768
-    output = completed.stdout + completed.stderr
+def sync_reply(status=0, *flags, global_flags=(), manager=None):
+    out, err = delivery_output("policy-sync", *flags, status=status, manager=manager, global_flags=global_flags)
+    assert len(out.encode("utf-8")) <= 32768
+    output = out + err
     assert not any(value in output for value in ("PRIVATE_", "delivery-policy.json", "Traceback",
                                                   "/synthetic/", "refs/heads/", "reviewer"))
-    reply = json.loads(completed.stdout)
+    reply = json.loads(out)
     assert reply["ok"] is (status == 0)
     return reply
 
@@ -961,7 +1011,7 @@ def test_policy_sync_attempts_no_effects_for_preview_or_unchanged(native, capsys
     assert status == 0 and reply["state"] == "preview"
     assert access == SYNC_PROJECT_READS
     assert reply["proposals"] == [{"board": "default", "mode": "none"}]
-    assert sync_reply(0, "--apply")["state"] == "applied"
+    assert sync_reply(0, "--apply", manager=native.manager)["state"] == "applied"
     status, reply, access = registered_policy_sync(native.manager, native.policy, capsys, "--apply", read_only=True)
     assert status == 0 and reply["state"] == "unchanged" and access == SYNC_PROJECT_READS
     assert native.query("delivery_policy_check")["policy"]["state"] == "valid"
@@ -972,7 +1022,7 @@ def test_policy_sync_attempts_no_effects_for_preview_or_unchanged(native, capsys
 def test_policy_sync_refuses_before_access(native, monkeypatch, tmp_path, capsys, signal_name, code):
     value = "kanban" if signal_name == "HERMES_SESSION_SOURCE" else str(tmp_path / "PRIVATE_ROOT")
     monkeypatch.setenv(signal_name, value)
-    reply = sync_reply(1, "--apply")
+    reply = sync_reply(1, "--apply", manager=native.manager)
     assert reply["state"] == "refused" and reply["error"] == code
     assert registered_policy_sync(native.manager, native.policy, capsys, "--apply", read_only=True) == (1, reply, [])
 
@@ -998,10 +1048,10 @@ def test_policy_sync_distinguishes_active_profile_from_explicit_selection(valida
 @pytest.mark.parametrize("raw,code", [(None, "policy_missing"),
                                      (b'{"policy_version":2,"boards":{"broken":{}}}', "policy_invalid"),
                                      (b'{"policy_version":2,"boards":{},"boards":{}}', "policy_duplicate_key")])
-def test_policy_sync_will_not_initialize_or_repair_policy(validation_file, raw, code):
+def test_policy_sync_will_not_initialize_or_repair_policy(operator, validation_file, raw, code):
     if raw is not None:
         validation_file.write_bytes(raw)
-    assert sync_reply(1, "--apply")["error"] == code
+    assert sync_reply(1, "--apply", manager=operator)["error"] == code
     assert (validation_file.read_bytes() if validation_file.exists() else None) == raw
     assert set(validation_file.parent.iterdir()) == ({validation_file} if raw is not None else set())
 
@@ -1010,7 +1060,7 @@ def test_policy_sync_will_not_initialize_or_repair_policy(validation_file, raw, 
                                          ("unreadable", "inventory_invalid"), ("link", "inventory_invalid"),
                                          ("alias", "inventory_invalid"), ("fifo", "inventory_invalid"),
                                          ("large", "inventory_metadata_limit"), ("root-link", "inventory_invalid")])
-def test_policy_sync_refuses_unreliable_inventory(validation_file, tmp_path, damage, code):
+def test_policy_sync_refuses_unreliable_inventory(operator, validation_file, tmp_path, damage, code):
     from hermes_cli import kanban_db as kb
 
     raw = json.dumps(mixed_policy()).encode()
@@ -1039,7 +1089,7 @@ def test_policy_sync_refuses_unreliable_inventory(validation_file, tmp_path, dam
         target = tmp_path / "PRIVATE_INVENTORY"
         kb.boards_root().rename(target)
         kb.boards_root().symlink_to(target, target_is_directory=True)
-    result = sync_reply(1, "--apply")
+    result = sync_reply(1, "--apply", manager=operator)
     assert result["error"] == code and "proposals" not in result
     assert validation_file.read_bytes() == raw
     assert set(validation_file.parent.iterdir()) == {validation_file, kb.boards_root()}
@@ -1047,7 +1097,7 @@ def test_policy_sync_refuses_unreliable_inventory(validation_file, tmp_path, dam
 
 @pytest.mark.parametrize("damage,code", [("link", "policy_path_fence"), ("hardlink", "policy_path_fence"),
                                          ("special-mode", "policy_protection_unsupported")])
-def test_policy_sync_will_not_remove_existing_file_protections(validation_file, tmp_path, damage, code):
+def test_policy_sync_will_not_remove_existing_file_protections(operator, validation_file, tmp_path, damage, code):
     raw = json.dumps(mixed_policy()).encode()
     validation_file.write_bytes(raw)
     target = tmp_path / "PRIVATE_ORIGINAL"
@@ -1062,7 +1112,7 @@ def test_policy_sync_will_not_remove_existing_file_protections(validation_file, 
         assert stat.S_IMODE(validation_file.lstat().st_mode) == 0o4640
     before = validation_file.lstat()
     entries = set(validation_file.parent.iterdir())
-    assert sync_reply(1, "--apply")["error"] == code
+    assert sync_reply(1, "--apply", manager=operator)["error"] == code
     assert_policy_file_preserved(validation_file, raw, before)
     assert set(validation_file.parent.iterdir()) == entries
     if damage != "special-mode":
@@ -1095,7 +1145,7 @@ def test_policy_sync_will_not_remove_policy_xattrs(native, monkeypatch, capsys):
     assert stat.S_IMODE(before.st_mode) == 0o640 and before.st_uid == os.geteuid() and before.st_nlink == 1
     if unsupported is None:
         assert os.getxattr(filename, attribute) == value
-        assert sync_reply(1, "--apply")["error"] == "policy_protection_unsupported"
+        assert sync_reply(1, "--apply", manager=native.manager)["error"] == "policy_protection_unsupported"
         assert os.getxattr(filename, attribute) == value
     else:
         assert_policy_xattr_signal(native, monkeypatch, capsys, before, attribute)
@@ -1125,17 +1175,17 @@ def assert_policy_xattr_signal(native, monkeypatch, capsys, policy_info, attribu
 @pytest.mark.parametrize("size,registered,code", [(1048576, True, None),
                                                    (1048576, False, "policy_candidate_size_limit"),
                                                    (1048577, True, "policy_size_limit")])
-def test_policy_sync_bounds_input_and_candidate_bytes(validation_file, size, registered, code):
+def test_policy_sync_bounds_input_and_candidate_bytes(operator, validation_file, size, registered, code):
     doc = {"policy_version": 2, "boards": {"default": {"mode": "none"}} if registered else {}}
     raw = json.dumps(dict(doc, extension="é"), ensure_ascii=False).encode()
     raw = raw[:-2] + b"x" * (size - len(raw)) + raw[-2:]
     validation_file.write_bytes(raw)
-    reply = sync_reply(0 if code is None else 1, "--apply")
+    reply = sync_reply(0 if code is None else 1, "--apply", manager=operator)
     assert (reply.get("error"), reply["state"]) == (code, "unchanged" if code is None else "failed")
     assert validation_file.read_bytes() == raw and set(validation_file.parent.iterdir()) == {validation_file}
 
 
-def test_policy_sync_report_sample_does_not_limit_apply(validation_file):
+def test_policy_sync_report_sample_does_not_limit_apply(operator, validation_file):
     from hermes_cli import kanban_db as kb
 
     validation_file.write_text('{"policy_version":2,"boards":{}}')
@@ -1143,14 +1193,14 @@ def test_policy_sync_report_sample_does_not_limit_apply(validation_file):
     slugs = [f"board-{i:03d}" + "a" * 55 for i in range(130)]
     for slug in reversed(slugs):
         kb.write_board_metadata(slug)
-    reply = sync_reply()
+    reply = sync_reply(manager=operator)
     assert reply["missing"] == reply["boards_scanned"] == 131 and reply["omitted"] == 3
     assert reply["proposals"] == [{"board": slug, "mode": "none"} for slug in slugs[:128]]
-    assert sync_reply(0, "--apply") == dict(reply, state="applied")
+    assert sync_reply(0, "--apply", manager=operator) == dict(reply, state="applied")
     assert list(json.loads(validation_file.read_bytes())["boards"]) == [*slugs, "default"]
 
 
-def test_policy_sync_bounds_directory_scan(validation_file):
+def test_policy_sync_bounds_directory_scan(operator, validation_file):
     from hermes_cli import kanban_db as kb
 
     raw = b'{"policy_version":2,"boards":{}}'
@@ -1158,7 +1208,7 @@ def test_policy_sync_bounds_directory_scan(validation_file):
     kb.boards_root().mkdir()
     for i in range(513):
         (kb.boards_root() / f"stub-{i}").mkdir()
-    assert sync_reply(1, "--apply")["error"] == "inventory_limit"
+    assert sync_reply(1, "--apply", manager=operator)["error"] == "inventory_limit"
     assert validation_file.read_bytes() == raw
 
 
@@ -1209,7 +1259,7 @@ def test_policy_sync_enforces_commit_boundary(native, monkeypatch, capsys, fault
         assert status == 0 and reply["state"] == "applied" and observed == ["staged", "publish"]
         assert reply.get("warning") == ("policy_directory_sync_failed" if fault == "directory-sync-failure" else None)
         assert set(json.loads(native.policy.read_bytes())["boards"]) == {*mixed_policy()["boards"], "default"}
-        assert sync_reply(0, "--apply")["state"] == "unchanged"
+        assert sync_reply(0, "--apply", manager=native.manager)["state"] == "unchanged"
     elif fault == "replace-failure":
         assert status == 1 and reply["error"] == "policy_write_failed" and observed == ["staged", "publish"]
         assert native.policy.read_bytes() == raw and native.policy.stat().st_ino == original_inode
@@ -1220,6 +1270,7 @@ def test_policy_sync_enforces_commit_boundary(native, monkeypatch, capsys, fault
 
 
 @pytest.mark.parametrize("diagnostic", ["policy_unreadable", "policy_nesting_limit"])
+@pytest.mark.usefixtures("stable_profile")
 def test_policy_file_failure_preserves_context(native, diagnostic):
     assert os.getuid() != 0
     run_id = native.claim()
@@ -1478,8 +1529,8 @@ def capped_reply(native, pad):
     raw = registry.dispatch("delivery_context", {"board": native.board, "task_id": native.task},
                             scope=native.manager.scope_key)
     assert "PRIVATE_" not in raw
-    completed = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
-    assert json.loads(completed.stdout) == json.loads(raw)  # CLI and tool share the one path
+    result = json.loads(raw)
+    assert native.public_cli(status=0 if result["ok"] else 1) == result
     return raw
 
 
@@ -1672,6 +1723,7 @@ def test_foreign_store_pins_are_refused(native, monkeypatch, tmp_path):
     assert not (tmp_path / "foreign.db").exists()
 
 
+@pytest.mark.usefixtures("stable_profile")
 def test_registered_query_has_no_effect_attempts(native):
     native.claim()
     native.handoff()
@@ -1795,6 +1847,7 @@ def test_query_preserves_same_process_write_lock(native, monkeypatch, name, owne
 
 @pytest.mark.parametrize("mode", ["wal", "delete"])
 @pytest.mark.parametrize("name", ["delivery_context", "delivery_policy_check"])
+@pytest.mark.usefixtures("stable_profile")
 def test_first_query_preserves_closed_store(native, monkeypatch, mode, name):
     if mode == "delete":
         assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
@@ -1852,6 +1905,7 @@ def test_unavailable_store_does_not_guess_or_repair(native, kind):
 @pytest.mark.parametrize("table,column", [
     ("tasks", "branch_name"), ("task_runs", "metadata"), ("task_events", "payload"),
 ])
+@pytest.mark.usefixtures("stable_profile")
 def test_unsupported_required_column_is_distinct(native, table, column):
     assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     native.claim()
@@ -1869,9 +1923,7 @@ def test_unsupported_required_column_is_distinct(native, table, column):
     assert attempted == []
     assert set(native.home.rglob("*")) == paths and file_bytes(native.home) == before
     assert result == {"ok": False, "error": "store_schema_unsupported"}
-    cli_result = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
-    assert cli_result.returncode == 1, cli_result.stdout + cli_result.stderr
-    assert json.loads(cli_result.stdout) == result
+    assert native.public_cli(status=1) == result
 
 
 @pytest.mark.parametrize("table", ["tasks", "task_runs", "task_events"])
@@ -1887,6 +1939,7 @@ def test_missing_required_table_is_unsupported(native, table):
 
 
 @pytest.mark.parametrize("column,compatible", [("TASK_ID", True), ("tas\u212a_id", False)])
+@pytest.mark.usefixtures("stable_profile")
 def test_required_columns_follow_sqlite_ascii_case_rules(native, monkeypatch, column, compatible):
     assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     native.claim()
@@ -1915,9 +1968,7 @@ def test_required_columns_follow_sqlite_ascii_case_rules(native, monkeypatch, co
         assert policy == expected_policy
     else:
         assert result == policy == {"ok": False, "error": "store_schema_unsupported"}
-    cli_result = cli("delivery", "context", "--board", native.board, "--task-id", native.task, check=False)
-    assert cli_result.returncode == (0 if compatible else 1), cli_result.stdout + cli_result.stderr
-    assert json.loads(cli_result.stdout) == result
+    assert native.public_cli(status=0 if compatible else 1) == result
 
 
 @pytest.mark.parametrize("table,columns", [
@@ -1926,6 +1977,7 @@ def test_required_columns_follow_sqlite_ascii_case_rules(native, monkeypatch, co
     ("task_events", ("id", "task_id", "run_id", "kind", "payload")),
 ])
 @pytest.mark.parametrize("stage", ["builder", "completed"])
+@pytest.mark.usefixtures("stable_profile")
 def test_projected_column_case_preserves_public_output(native, monkeypatch, table, columns, stage):
     assert native.conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     native.claim()

@@ -70,7 +70,10 @@ for required in __init__.py plugin.yaml delivery/service.py scripts/verify.sh te
     test -f "$staging/source/$required"
 done
 chmod -R a+rX "$staging/source"
-if [[ $# -eq 0 ]]; then set -- bash scripts/verify.sh; fi
+if [[ $# -eq 0 ]]; then set -- quick; fi
+case $1 in
+    quick|compat|full) set -- bash scripts/verify.sh "$@" ;;
+esac
 docker run --rm --name "$run" --label "$label" --network none \
     --env "DELIVERY_EXPECTED_HERMES=${DELIVERY_EXPECTED_HERMES-}" \
     --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \

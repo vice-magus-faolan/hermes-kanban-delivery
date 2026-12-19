@@ -24,7 +24,10 @@ jobs:
       - name: Verify native queries and boundaries without networking
         env:
           TMPDIR: ${{ runner.temp }}
-        run: bash scripts/verify-docker.sh
+        run: |
+          suite=compat
+          if [[ $DELIVERY_EXPECTED_HERMES == v1.0.7 ]]; then suite=full; fi
+          bash scripts/verify-docker.sh "$suite"
       - name: Verify runtime identity, Docker input privacy and failure cleanup
         env:
           TMPDIR: ${{ runner.temp }}
