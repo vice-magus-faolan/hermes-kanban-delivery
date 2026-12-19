@@ -373,6 +373,7 @@ def test_policy_states(native, config, state):
     ({"review": {"required": False, "allowed_profiles": ["reviewer"]}}, "review_policy_invalid"),
     ({"review": {"required": True, "allowed_profiles": ["reviewer", "reviewer"]}}, "review_policy_invalid"),
     ({"local_target_integration": "false"}, "local_target_integration_invalid"),
+    ({"local_target_integration": None}, "local_target_integration_invalid"),
     ({"repository": "relative"}, "source_policy_invalid"),
     pytest.param({"transport": "ssh", "ssh": {"host": "example.invalid", "user": "synthetic", "port": 0}},
                  "ssh_invalid", id="ssh-port"),
@@ -476,18 +477,125 @@ def test_policy_validate_rejects_bad_siblings_without_breaking_selected_queries(
     assert context["context"]["phase"] == "builder" and native.policy.read_bytes() == raw
 
 
-def test_policy_validate_rejects_ambiguous_board_without_changing_legacy_selection(native):
+def members(value: dict) -> str:
+    return json.dumps(value)[1:-1]
+
+
+FOREIGN_ENTRY = '"foreign":{"PRIVATE_FOREIGN_CANARY":"PRIVATE_FOREIGN_CANARY"}'
+UNREVIEWED = members({key: value for key, value in git_policy().items() if key != "review"})
+DUPLICATE_POLICY = {"state": "invalid", "diagnostics": ["policy_duplicate_key"]}
+
+
+def spliced_policy(project: str, *, boards: str = FOREIGN_ENTRY, envelope: str = "") -> bytes:
+    """Raw text, so repeated (and escaped) keys reach the decoder as written."""
+    prefix = envelope + "," if envelope else ""
+    return ('{%s"policy_version":2,"boards":{"project":{%s},%s}}' % (prefix, project, boards)).encode()
+
+
+def public_policy_replies(native) -> list[dict]:
+    """The same selected policy through both registered tools and both CLI commands."""
+    selected = cli("delivery", "policy-check", "--board", native.board)
+    assert "PRIVATE_" not in selected.stdout + selected.stderr
+    context = cli("delivery", "context", "--board", native.board, "--task-id", native.task)
+    assert "PRIVATE_" not in context.stdout + context.stderr
+    replies = [native.query("delivery_policy_check"), json.loads(selected.stdout)]
+    contexts = [native.query(), json.loads(context.stdout)]
+    assert replies[0] == replies[1] and contexts[0] == contexts[1]
+    assert contexts[0]["policy"] == replies[0]["policy"]
+    return [*replies, *contexts]
+
+
+AMBIGUOUS_SELECTIONS = [
+    pytest.param(spliced_policy(members(git_policy()) + ',"local_target_integration":true'),
+                 id="conflicting-integration"),
+    pytest.param(spliced_policy(members(git_policy()) + r',"local_target_\u0069ntegration":true'),
+                 id="escaped-integration"),
+    pytest.param(spliced_policy(members(git_policy()), boards=r'"\u0070roject":{"mode":"none"},' + FOREIGN_ENTRY),
+                 id="escaped-board"),
+    pytest.param(spliced_policy(UNREVIEWED + ',"review":{"required":true,"allowed_profiles":["reviewer"],'
+                                r'"allowed_\u0070rofiles":["outsider"]}'), id="nested-review"),
+    pytest.param(spliced_policy(members(git_policy()),
+                                envelope=r'"defaults":{"push":"forbidden","p\u0075sh":"allowed"}'), id="defaults"),
+    pytest.param(spliced_policy(members(git_policy()), envelope='"policy_version":1'), id="version"),
+    pytest.param(spliced_policy(members(git_policy()), envelope='"boards":{}'), id="boards"),
+]
+
+
+@pytest.mark.parametrize("raw", AMBIGUOUS_SELECTIONS)
+def test_selected_queries_refuse_ambiguity_affecting_the_board(native, raw):
+    run = native.claim()
+    native.conn.close()
+    native.policy.write_bytes(raw)
+    replies = public_policy_replies(native)
+    for reply in replies:
+        assert reply["ok"] is True and reply["board"] == native.board
+        assert reply["policy"] == DUPLICATE_POLICY
+        assert reply["authority"] == "observation_only" and reply["effect_clearance"] == "not_established"
+    # Accessible native task facts survive the policy refusal.
+    assert replies[2]["context"]["phase"] == "builder" and replies[2]["context"]["run_id"] == run
+    # The whole-document check reports the same ambiguity.
+    reply = whole_policy_reply(1)
+    assert reply["boards_checked"] is None
+    assert reply["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
+    assert native.policy.read_bytes() == raw
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(spliced_policy(members(git_policy()),
+                                boards='"foreign":{"PRIVATE_FOREIGN_CANARY":"a","PRIVATE_FOREIGN_CANARY":"b"}'),
+                 id="foreign-entry"),
+    pytest.param(spliced_policy(members(git_policy()), boards=FOREIGN_ENTRY + r',"\u0066oreign":{"mode":"none"}'),
+                 id="foreign-key"),
+    pytest.param(spliced_policy(members(git_policy()), envelope='"local_source_roots":["/PRIVATE_EXTENSION_CANARY"],'
+                                                            '"local_source_roots":[]'), id="extension"),
+])
+def test_ambiguity_confined_elsewhere_does_not_control_selection(native, raw):
     native.claim()
     native.conn.close()
-    # Spell the second key differently on disk; both decode to the same slug.
-    raw = br'{"policy_version":2,"boards":{"project":{},"\u0070roject":{"mode":"none"}}}'
+    clean = public_policy_replies(native)[0]["policy"]
+    assert clean["state"] == "valid"
     native.policy.write_bytes(raw)
-    reply = whole_policy_reply(1)
-    assert reply["state"] == "invalid" and reply["boards_checked"] is None
-    assert reply["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
-    selected = json.loads(cli("delivery", "policy-check", "--board", native.board).stdout)
-    assert selected["policy"] == native.public_cli()["policy"]
-    assert selected["policy"]["state"] == "not_applicable"
+    assert all(reply["policy"] == clean for reply in public_policy_replies(native))
+    # Whole-document validation stays strict about the same bytes.
+    assert whole_policy_reply(1)["diagnostics"] == [{"location": "document", "code": "policy_duplicate_key"}]
+
+
+@pytest.mark.parametrize("declared", ["omitted", False, True])
+def test_local_target_integration_omitted_is_unknown_not_true(native, declared):
+    config = git_policy()
+    if declared == "omitted":
+        del config["local_target_integration"]
+    else:
+        config["local_target_integration"] = declared
+    native.write_policy(config)
+    native.claim()
+    native.conn.close()
+    for reply in public_policy_replies(native):
+        selected = reply["policy"]["config"]
+        assert selected["local_target_integration"] is (None if declared == "omitted" else declared)
+        # Target integration and categorical push restriction are separate facts.
+        assert selected["effects"]["push"] == "operator-required"
+        assert reply["effect_clearance"] == "not_established"
+
+
+def test_restricted_instance_sees_only_permitted_ambiguity(native):
+    import hermes_yaml as yaml
+    config_path = native.home / "config.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    entry = config["plugins"].setdefault("entries", {}).setdefault("kanban-delivery", {})
+    entry["settings"] = {"allowed_boards": [native.board]}
+    config_path.write_text(yaml.safe_dump(config))
+    native.claim()
+    native.conn.close()
+    native.policy.write_bytes(spliced_policy(members(git_policy()) + ',"local_target_integration":true',
+                                             boards='"foreign":{"mode":"none","mode":"git"}'))
+    assert all(reply["policy"] == DUPLICATE_POLICY for reply in public_policy_replies(native))
+    fenced = {"ok": False, "error": "profile_board_fence"}
+    assert native.query("delivery_policy_check", board="foreign") == fenced
+    outside = cli("delivery", "policy-check", "--board", "foreign", check=False)
+    assert outside.returncode == 1 and json.loads(outside.stdout) == fenced
+    # A restricted instance still cannot run the whole-document check.
+    assert whole_policy_reply(1)["diagnostics"] == [{"location": "access", "code": "profile_board_fence"}]
 
 
 @pytest.mark.parametrize("raw,code,location", [

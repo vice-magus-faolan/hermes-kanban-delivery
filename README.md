@@ -179,8 +179,11 @@ SSH ports must be integers, not numeric strings. `none` and `unconfigured` are
 valid entries but do not make a board ready to deliver. Optional defaults,
 operational metadata and free-form restrictions are accepted as extension data,
 not interpreted or emitted. Unlike a policy initializer, this command does not
-fill in missing fields or coerce values. Duplicate JSON keys are refused;
-neither selected-board query changes its existing parsing or scope.
+fill in missing fields or coerce values. A repeated JSON key anywhere in the
+document is refused, including an escaped spelling of the same key (such as
+`"\u0070roject"` beside `"project"`). The selected-board queries apply that
+rule only to what governs their answer (see
+[Results and boundaries](#results-and-boundaries)).
 
 For a check, exit `0` means the complete document passed; exit `1` means it was
 missing, invalid, refused or unavailable. The CLI handles invalid command-line
@@ -302,6 +305,33 @@ starting with `-` is rejected as `ssh_invalid`; hyphens inside either field are
 allowed. Missing optional integration/effect settings remain unknown; PR-only
 `false` is preserved. Commands and free-form policy prose are not returned. No
 defaults or board registrations are saved.
+
+A selected answer is refused as `invalid` with `policy_duplicate_key` when a
+JSON key repeats where it could change that answer: `policy_version`, `boards`
+or `defaults` at the top level; the selected board's slug in `boards`; or any
+key anywhere inside the selected board's entry or `defaults`. Escaped
+spellings count as the same key, so `"local_target_\u0069ntegration"` repeats
+`"local_target_integration"`. The reply names no other board or value, and the
+context query still reports accessible native task information. A repeated key
+confined to another board's entry, another board's slug or uninterpreted
+top-level extension data does not change the selected answer. Use
+`policy-validate` to find it; whole-document validation still refuses it.
+
+`local_target_integration` concerns only the board's `integration_target_ref`
+(normally the default branch). The selected Git config reports it as:
+
+| Value | Meaning |
+| --- | --- |
+| `false` | PR-only delivery: work reaches the target ref only through a pull request merge, not a local update. |
+| `true` | The policy records local target integration as a supported route for this board. |
+| `null` | Omitted from the policy: unknown. It is not `true` and supports no local update. |
+
+An explicit JSON `null` or a non-boolean value is `local_target_integration_invalid`.
+`policy.config.effects.push` is a separate, categorical restriction on push
+effects. It does not distinguish a topic-branch push from an update of the
+target ref, and anything other than a known category is `unknown`. Neither
+field nor any combination of them grants push, merge or target integration:
+every reply still says `effect_clearance: not_established`.
 
 Both queries report an unreadable file as `policy_unreadable` and JSON nested too
 deeply to parse as `policy_nesting_limit`. In either case the policy is `invalid`,
