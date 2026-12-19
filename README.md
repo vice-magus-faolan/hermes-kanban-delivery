@@ -64,9 +64,9 @@ The test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6
 and v1.0.7 on Linux x86-64. The pinned first-use check below is for v0.23.6 and
 v1.0.7; the older targets test admission and queries from the installed
 directory. Other releases and architectures are not verified. The manifest's
-`requires_hermes` refuses v1.0.0 through v1.0.6 and anything after v1.0.7; the
-native gate can't express a union of ranges, so it still admits untested
-releases between v0.22.2 and v0.23.6.
+`requires_hermes` admits every release from v0.22.2 up to v1.0.7 except v1.0.0
+through v1.0.6. The native gate can't express a union of ranges, so untested 0.x
+releases, including any future v0.24 or later 0.x release, are admitted too.
 
 ### First use on stock Hermes v0.23.6 or v1.0.7
 
@@ -446,9 +446,10 @@ report lists to 16 identities. Diagnostics are code-authored, never raw exceptio
 
 Stock native `connect` can initialize/migrate, and `kanban_show` includes prose,
 unrelated role history and a capped event tail. `delivery/store.py` is therefore
-a narrow read-only SQLite compatibility adapter for the five tested release
-schemas. It uses task-local parameterized SELECTs in one snapshot, `mode=ro` and
-`query_only`, without schema repair or lifecycle SQL writes. Native profile/root
+a narrow read-only SQLite compatibility adapter for the six tested release
+schemas (v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6 and v1.0.7). It uses
+task-local parameterized SELECTs in one snapshot, `mode=ro` and `query_only`,
+without schema repair or lifecycle SQL writes. Native profile/root
 and dispatcher-ownership helpers retain their existing scope semantics. Required
 columns are checked in the same bounded snapshot as their reads; pinned policy
 checks require only worker-identity columns, while unpinned policy checks do not
