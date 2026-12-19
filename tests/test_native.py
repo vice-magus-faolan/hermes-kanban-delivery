@@ -23,7 +23,7 @@ from hermes_cli.kanban_db_connect import connect
 from hermes_cli.sqlite_safe_read import connect_tracked, has_live_connection
 
 ROOT = Path(__file__).resolve().parents[1]
-FIRST_USE_TARGET = "v0.23.6"
+FIRST_USE_TARGETS = {"v0.23.6", "v1.0.7"}
 SHA = "a" * 40
 OTHER = "b" * 40
 AUDIT: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("query_audit", default=None)
@@ -103,7 +103,7 @@ def installed(tmp_path_factory):
     home = tmp_path_factory.mktemp("installed")
     admitted = Path("/opt/fixture/home")
     source = admitted / "plugins" / "kanban-delivery"
-    pinned_install = os.environ.get("DELIVERY_EXPECTED_HERMES") == FIRST_USE_TARGET
+    pinned_install = os.environ.get("DELIVERY_EXPECTED_HERMES") in FIRST_USE_TARGETS
     plugin = home / "plugins" / "kanban-delivery"
     # Do not carry Git internals or bytecode generated during online admission
     # into the offline process. The pin's native provenance record is separate.
@@ -237,8 +237,24 @@ def test_native_safe_wal_runtime(native, capsys):
               f"executable={sys.executable}, uid={os.getuid()}, journal=wal")
 
 
-@pytest.mark.skipif(os.environ.get("DELIVERY_EXPECTED_HERMES") != FIRST_USE_TARGET,
-                    reason="pinned native first use is verified on stock v0.23.6")
+def test_manifest_admits_only_the_tested_lines():
+    """Judge the real manifest with the running release's own requires_hermes gate."""
+    from hermes_cli.plugins_manifest import requires_hermes_error, running_hermes_version, version_satisfies
+    from hermes_yaml import safe_load
+
+    manifest = safe_load((ROOT / "plugin.yaml").read_text())
+    assert requires_hermes_error(manifest) is None
+    assert f"v{running_hermes_version()}" == os.environ["DELIVERY_EXPECTED_HERMES"]
+    spec = manifest["requires_hermes"]
+    for tested in ("0.22.2", "0.22.5", "0.23.1", "0.23.3", "0.23.6", "1.0.7"):
+        assert version_satisfies(spec, tested), tested
+    # No 0.24 or later 0.x release exists; the gate cannot express a union of ranges.
+    for untested in ("0.22.1", "1.0.0", "1.0.6", "1.0.8", "1.1.0", "2.0.0"):
+        assert not version_satisfies(spec, untested), untested
+
+
+@pytest.mark.skipif(os.environ.get("DELIVERY_EXPECTED_HERMES") not in FIRST_USE_TARGETS,
+                    reason="pinned native first use is verified on stock v0.23.6 and v1.0.7")
 def test_pinned_install_answers_first_queries(native, capsys):
     assert os.getuid() == 65532
     revision = Path("/opt/fixture/revision").read_text().strip()
@@ -1209,7 +1225,9 @@ def review_with_session(native, kind, worker_session=SESSION, admitted=(SESSION,
         admit(native, session)
     verdict = dict(VERDICTS[kind])
     if worker_session is not ABSENT:
-        verdict["worker_session_id"] = worker_session  # the key native workers stamp
+        # The key native workers stamp. Here a non-worker caller supplies it through the
+        # native completion API, and a match still results: a match does not prove the source.
+        verdict["worker_session_id"] = worker_session
     native.complete(verdict)
     return native.run
 
@@ -1234,9 +1252,12 @@ def review_with_session(native, kind, worker_session=SESSION, admitted=(SESSION,
     (7, [], {"state": "malformed", "diagnostics": ["worker_session_malformed", "admission_missing"]}),
     ("", [SESSION, SESSION], {"state": "malformed",
                               "diagnostics": ["worker_session_malformed", "admission_duplicate"]}),
+    (SESSION.ljust(512, "x"), [SESSION.ljust(512, "x")], {"state": "matched"}),
+    (SESSION.ljust(513, "x"), [SESSION.ljust(513, "x")],
+     {"state": "malformed", "diagnostics": ["worker_session_malformed", "admission_malformed"]}),
 ], ids=["matched", "different", "whitespace", "case", "no-worker-session", "no-admission", "neither",
         "duplicate", "conflicting-duplicate", "blank", "spaces", "control", "null", "non-string",
-        "blank-and-duplicate"])
+        "blank-and-duplicate", "512-characters", "513-characters"])
 def test_review_session_evidence_is_separate_from_recorded_verdict(native, kind, worker_session,
                                                                    admitted, expected):
     run_id = review_with_session(native, kind, worker_session, admitted)

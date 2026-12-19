@@ -11,11 +11,11 @@ an owned scratch directory. Product tests execute only in disposable non-root,
 network-denied containers. Online image bootstrap uses unmodified official Hermes
 tags and the release's frozen PM environment builder with its default pinned
 interpreter, preserving lock overrides;
-plugin test dependencies are pinned in `requirements-test.txt`. For v0.23.6, the
-build packages only the plugin files in a disposable Git source. It runs native
-`plugins install --ref … --enable` as uid 65532 from an empty home, then verifies
-the checked-out pin and runs a fresh enabled listing. The other targets retain
-native enablement from a staged directory. Offline tests use the installed
+plugin test dependencies are pinned in `requirements-test.txt`. For v0.23.6 and
+v1.0.7, the build packages only the plugin files in a disposable Git source. It
+runs native `plugins install --ref … --enable` as uid 65532 from an empty home,
+then verifies the checked-out pin and runs a fresh enabled listing. The other
+targets retain native enablement from a staged directory. Offline tests use the installed
 plugin and selection produced by that build, checking plugin bytes against the
 mounted candidate; changed plugin code requires a rebuild. No live Hermes home,
 credentials, board state or Docker socket is mounted.
@@ -23,7 +23,7 @@ credentials, board state or Docker socket is mounted.
 ```sh
 export TMPDIR="$HOME/.cache/kanban-delivery-tests"
 mkdir -p "$TMPDIR"
-# Select v0.22.2, v0.22.5, v0.23.1, v0.23.3 or v0.23.6.
+# Select v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6 or v1.0.7.
 export DELIVERY_EXPECTED_HERMES=v0.23.6
 export DELIVERY_TEST_IMAGE="hermes-kanban-delivery:$DELIVERY_EXPECTED_HERMES"
 docker build --build-arg HERMES_REF="$DELIVERY_EXPECTED_HERMES" -t "$DELIVERY_TEST_IMAGE" -f docker/Dockerfile .
@@ -52,9 +52,11 @@ no tests discovered is an error. Native fixtures produce lifecycle states throug
 stock APIs, exercise registered tools and actual CLI adapters, and contrast
 privacy/fences/incomplete or invalid review evidence with valid positives.
 
-The v0.23.6 first-use test checks the enabled Git pin and calls both public commands
-in fresh processes against a native task. It verifies the selected policy,
-task identity and phase, observation-only status and unchanged records.
+The v0.23.6 and v1.0.7 first-use test checks the enabled Git pin and calls both
+public commands in fresh processes against a native task. It verifies the
+selected policy, task identity and phase, observation-only status and unchanged
+records. Every target judges the real manifest with its own `requires_hermes`
+gate: all six targets are admitted, untested 1.0.x and later releases are not.
 
 Policy sync tests use installed CLI entrypoints and native board producers in
 disposable homes. They compare the published policy with the original decisions
@@ -81,7 +83,7 @@ cleanup preserved. The matching-target canonical run supplies the positive case.
 
 ## CI and design
 
-The `verify` workflow runs all five stock release targets on PRs and on pushes to
+The `verify` workflow runs all six stock release targets on PRs and on pushes to
 main, without duplicate feature-branch push suites. The plugin is one shared
 component: all current product tests are affected by its runtime or verification
 changes, so full PR testing is the conservative impact selection. Hosted results

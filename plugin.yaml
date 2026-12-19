@@ -6,7 +6,8 @@ author: Hermes Kanban Delivery contributors
 license: GPL-3.0-or-later
 platforms:
   - linux
-requires_hermes: ">=0.22.2,<0.24.0"
+# The native gate only ANDs clauses; exclude the untested 1.0.x releases.
+requires_hermes: ">=0.22.2,<=1.0.7,!=1.0.0,!=1.0.1,!=1.0.2,!=1.0.3,!=1.0.4,!=1.0.5,!=1.0.6"
 python_dependencies: []
 provides_tools:
   - delivery_policy_check
