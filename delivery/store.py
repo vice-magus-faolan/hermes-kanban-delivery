@@ -178,11 +178,44 @@ def history(conn, task_id: str) -> tuple[list[dict], list[dict]]:
     return decode_rows(runs, "metadata"), decode_rows(events, "payload")
 
 
+# Owner admissions are flat objects. Nesting is bounded on the raw text before
+# decoding, so the outcome never depends on the interpreter's recursion limit or stack.
+MAX_ADMISSION_DEPTH = 32
+
+
+def nesting_depth(raw: str) -> int:
+    """Deepest JSON array/object nesting; brackets inside strings (escaped or not) don't count."""
+    depth = deepest = 0
+    quoted = escaped = False
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif quoted:
+            escaped, quoted = char == "\\", char != '"'
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif char in "]}":
+            depth -= 1
+    return deepest
+
+
+def admission(raw: object, size: int | None) -> dict | None:
+    if (size or 0) > 65536 or (isinstance(raw, str) and nesting_depth(raw) > MAX_ADMISSION_DEPTH):
+        return None
+    try:
+        return object_json(raw)
+    except QueryError:
+        return None
+
+
 def admissions(conn, task_id: str, run_id: int) -> list[dict | None]:
     """Owner admission payloads for exactly this task and run; two are enough to show ambiguity.
 
     Unlike lifecycle history, one damaged admission must not hide the recorded review:
-    an unreadable, oversized or excessively nested payload is returned as None
+    an unreadable, oversized or too deeply nested payload is returned as None
     (malformed evidence).
     """
     rows = conn.execute(
@@ -190,13 +223,7 @@ def admissions(conn, task_id: str, run_id: int) -> list[dict | None]:
         "length(payload) AS payload_size FROM task_events WHERE task_id=? AND run_id=? "
         "AND kind='owner_admitted' ORDER BY id LIMIT 2", (task_id, run_id),
     ).fetchall()
-    result = []
-    for row in rows:
-        try:
-            result.append(object_json(row["payload"]) if (row["payload_size"] or 0) <= 65536 else None)
-        except (QueryError, RecursionError):
-            result.append(None)
-    return result
+    return [admission(row["payload"], row["payload_size"]) for row in rows]
 
 
 def decode_rows(rows: list, field: str) -> list[dict]:

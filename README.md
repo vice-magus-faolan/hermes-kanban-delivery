@@ -383,12 +383,29 @@ literally and are never returned.
 | `ambiguous` | More than one admission for the verdict run. | `admission_duplicate` |
 | `malformed` | A blank, non-string or control-character session, or an unreadable admission. | `worker_session_malformed`, `admission_malformed` |
 
+An admission is unreadable when its payload is not a JSON object, is longer than
+65,536 characters, has no valid `session_id`, or nests arrays and objects more
+than 32 levels deep (the payload object itself is level 1). Depth is counted on
+the raw text before decoding, ignoring brackets inside strings, so the result
+does not depend on the Python version, recursion limit or stack size.
+
 If several apply, the state follows that order of precedence: `malformed`, then
-`ambiguous`, then `missing`; all applicable diagnostics are listed. `missing`
-does not withdraw the recorded review: older stores remain usable, but binding is
-unproven. `matched` adds no authority and does not establish who acted outside
-native records; `effect_clearance` remains `not_established`. Read cost is one
-task- and run-scoped query of at most two admission rows in the same snapshot.
+`ambiguous`, then `missing`; all applicable diagnostics are listed. For example,
+a damaged admission beside a second one, in either order, is `malformed` with
+`admission_malformed` and `admission_duplicate`; two readable admissions are
+`ambiguous`. `missing` does not withdraw the recorded review: older stores remain
+usable, but binding is unproven. `matched` adds no authority and does not
+establish who acted outside native records; `effect_clearance` remains
+`not_established`. Read cost is one task- and run-scoped query of at most two
+admission rows, in event order, in the same snapshot; later admissions are not
+read.
+
+Session evidence is optional and never displaces the verdict. If adding
+`session` would push a reply over the 32,768-byte response cap, `session` is
+omitted and the recorded review is returned unchanged, with complete artifact
+identities. A `recorded` review without `session` therefore means the evidence
+did not fit. A reply that exceeds the cap even without `session` is still
+`response_limit`.
 
 Reads use the native shared board root, not another profile's private stores.
 For an additional profile-local narrowing, configure plugin setting

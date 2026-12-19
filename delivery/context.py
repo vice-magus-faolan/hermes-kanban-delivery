@@ -162,17 +162,21 @@ SESSION_STATES = (("malformed", ("worker_session_malformed", "admission_malforme
 
 def session_id(value: object) -> str | None:
     """A literal, nonblank session identifier; compared exactly and never emitted."""
-    literal = text(value)
-    return literal if literal and literal.strip() else None
+    identifier = text(value)
+    return identifier if identifier and identifier.strip() else None
 
 
-def admitted_session(admissions: list[dict | None]) -> tuple[str | None, str | None]:
+def admitted_session(admissions: list[dict | None]) -> tuple[str | None, list[str]]:
+    """Judge every sampled admission: a damaged one is reported even beside a duplicate."""
     if not admissions:
-        return None, "admission_missing"
-    if len(admissions) > 1:
-        return None, "admission_duplicate"
-    admitted = session_id(admissions[0].get("session_id")) if admissions[0] is not None else None
-    return admitted, None if admitted else "admission_malformed"
+        return None, ["admission_missing"]
+    sessions = [session_id(item.get("session_id")) if item is not None else None for item in admissions]
+    codes = []
+    if None in sessions:
+        codes.append("admission_malformed")
+    if len(sessions) > 1:
+        codes.append("admission_duplicate")
+    return (None if codes else sessions[0]), codes
 
 
 def session_fact(metadata: dict, admissions: list[dict | None]) -> dict:
@@ -186,7 +190,7 @@ def session_fact(metadata: dict, admissions: list[dict | None]) -> dict:
         claimed = session_id(metadata["worker_session_id"])
         worker = None if claimed else "worker_session_malformed"
     admitted, admission = admitted_session(admissions)
-    diagnostics = [code for code in (worker, admission) if code]
+    diagnostics = [worker, *admission] if worker else admission
     if not diagnostics:
         if claimed == admitted:
             return {"state": "matched"}
