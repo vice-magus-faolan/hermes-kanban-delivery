@@ -15,6 +15,9 @@ MAX_POLICY_BYTES = 1024 * 1024
 MAX_BOARD_DIAGNOSTICS = 128
 EFFECT_FIELDS = ("push", "deployment", "restart", "live_evaluation")
 EFFECT_VALUES = {"operator-required", "forbidden", "disabled", "manual", "allowed"}
+# Envelope keys every selected answer depends on. Other top-level keys are
+# uninterpreted extension data, so their faults do not refuse a selected query.
+GOVERNING_KEYS = frozenset({"policy_version", "boards", "defaults"})
 
 
 def review_config(value: object) -> dict:
@@ -55,8 +58,8 @@ def ssh_config(value: object) -> dict:
 def board_config(config: object) -> dict:
     if not isinstance(config, dict) or config.get("mode") not in ("git", "none", "unconfigured"):
         raise QueryError("board_policy_invalid")
-    integration = config.get("local_target_integration", True)
-    if type(integration) is not bool:
+    # Omitted is reported as null (unknown), never as true; explicit null is invalid.
+    if "local_target_integration" in config and type(config["local_target_integration"]) is not bool:
         raise QueryError("local_target_integration_invalid")
     result = {"mode": config["mode"]}
     if config["mode"] != "git":
@@ -112,6 +115,36 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+class Decoded(dict):
+    """A decoded JSON object that remembers which of its own keys repeated."""
+    __slots__ = ("duplicates",)
+
+
+def recording_object(pairs: list[tuple[str, object]]) -> Decoded:
+    # Keys arrive already unescaped, so "\u0070roject" repeats "project".
+    result, duplicates = Decoded(), set()
+    for key, value in pairs:
+        if key in result:
+            duplicates.add(key)
+        result[key] = value
+    result.duplicates = frozenset(duplicates)
+    return result
+
+
+def ambiguous(value: object) -> bool:
+    """Whether any object in this decoded subtree repeated a key (iterative: no depth limit)."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Decoded):
+            if item.duplicates:
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
 def reject_non_json_number(_: str) -> None:
     raise QueryError("policy_malformed")
 
@@ -133,13 +166,17 @@ def decode_document(raw: bytes | str, *, strict: bool) -> dict:
         if strict:
             policy = strict_json(raw)
         else:
-            policy = json.loads(raw)
+            # Same stdlib decoder; duplicates are recorded for scoped refusal.
+            policy = json.loads(raw, object_pairs_hook=recording_object)
     except QueryError:
         raise
     except RecursionError:
         raise QueryError("policy_nesting_limit") from None
     except (ValueError, UnicodeError):
         raise QueryError("policy_malformed") from None
+    # Strict decoding has already refused every duplicate.
+    if isinstance(policy, Decoded) and policy.duplicates & GOVERNING_KEYS:
+        raise QueryError("policy_duplicate_key")
     if not isinstance(policy, dict) or type(policy.get("policy_version")) is not int or policy["policy_version"] != 2:
         raise QueryError("policy_version_invalid")
     if not isinstance(policy.get("boards"), dict):
@@ -148,8 +185,11 @@ def decode_document(raw: bytes | str, *, strict: bool) -> dict:
 
 
 def load(filename: Path, board: str) -> dict:
+    """Answer for one board; ambiguity only in other boards' entries cannot affect it."""
     policy = load_document(filename)
     boards = policy["boards"]
+    if board in boards.duplicates or ambiguous(boards.get(board)) or ambiguous(policy.get("defaults")):
+        raise QueryError("policy_duplicate_key")
     if board not in boards:
         return {"state": "unconfigured", "diagnostics": ["board_policy_missing"]}
     selected = board_config(boards[board])

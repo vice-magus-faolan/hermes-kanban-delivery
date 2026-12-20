@@ -24,12 +24,27 @@ credentials, board state or Docker socket is mounted.
 export TMPDIR="$HOME/.cache/kanban-delivery-tests"
 mkdir -p "$TMPDIR"
 # Select v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6 or v1.0.7.
-export DELIVERY_EXPECTED_HERMES=v0.23.6
+export DELIVERY_EXPECTED_HERMES=v1.0.7
 export DELIVERY_TEST_IMAGE="hermes-kanban-delivery:$DELIVERY_EXPECTED_HERMES"
 docker build --build-arg HERMES_REF="$DELIVERY_EXPECTED_HERMES" -t "$DELIVERY_TEST_IMAGE" -f docker/Dockerfile .
-bash scripts/verify-docker.sh
-python3 scripts/test-docker-inputs.py
+bash scripts/verify-docker.sh  # quick: normal local verification
+python3 scripts/test-docker-inputs.py  # when changing the container boundary
 ```
+
+For iteration, run just the cases affected by the change. For example:
+
+```sh
+bash scripts/verify-docker.sh python -m pytest -q -p no:cacheprovider tests/test_native.py \
+  -k 'ambiguity or local_target_integration or restricted_instance or policy_invariants or bad_siblings'
+```
+
+This direct pytest command is focused feedback, not runtime qualification. The
+`quick` and `full` wrapper modes both check runtime identity, validate and run
+Doctor. The default `quick` checks installed commands, native lifecycle, policy
+isolation, write boundaries and refusals; it is local feedback only. Use
+`bash scripts/verify-docker.sh full` to reproduce a CI job: it runs every test
+without a filter. Do not repeat a full run for review when the existing evidence
+answers the question.
 
 `DELIVERY_EXPECTED_HERMES` is required for canonical verification: a literal stock
 release tag `vX.Y.Z`, without spaces, prerelease or build suffixes. It comes from
@@ -58,6 +73,12 @@ selected policy, task identity and phase, observation-only status and unchanged
 records. Every target judges the real manifest with its own `requires_hermes`
 gate: all six targets are admitted, untested 1.0.x and later releases are not.
 
+Field permutations call the policy validator directly. Most adapter tests run
+through the installed parser and handler in the test process, checking JSON,
+exit codes and the registered tools without booting Hermes per case. Keep fresh
+processes for first use, CLI routing, profile selection, category discovery,
+concurrent writers and an end-to-end sync cycle.
+
 Policy sync tests use installed CLI entrypoints and native board producers in
 disposable homes. They compare the published policy with the original decisions
 and extensions, audit the registered handler separately from native startup,
@@ -65,7 +86,12 @@ and contrast contention, stale inputs and failed publication with a real apply.
 
 The application-effects check observes attempted process/network/filesystem/SQLite
 effects at the Python audit boundary; SQLite-managed reader WAL/SHM bookkeeping
-is permitted. Intact-store first-call and partial-sidecar fixtures compare complete
+is permitted. On v1.0.7, the query audit fixture keeps digest checking active
+for the copied profile config with a future file timestamp. Otherwise the native
+cache key can change as the file ages past two seconds and Hermes can attempt
+a config backup in the middle of the audit. These checks cover a stable loaded
+profile, not cold Hermes config bookkeeping. They do not prime a plugin query or
+exempt filesystem events. Intact-store first-call and partial-sidecar fixtures compare complete
 committed logical history/schema and exact non-database settings, with real foreign
 history. Separate damaged-header/frame contrasts retain independently known
 WAL-only task/run/event history through both public handlers: recovered
@@ -84,9 +110,9 @@ cleanup preserved. The matching-target canonical run supplies the positive case.
 ## CI and design
 
 The `verify` workflow runs all six stock release targets on PRs and on pushes to
-main, without duplicate feature-branch push suites. The plugin is one shared
-component: all current product tests are affected by its runtime or verification
-changes, so full PR testing is the conservative impact selection. Hosted results
+main, without duplicate feature-branch push suites. Every target runs `full`, the
+unfiltered suite. Every job retains native admission, manifest,
+validation, Doctor, input privacy, runtime mismatch and cleanup checks. Hosted results
 are separate from local verification; do not claim a pass before the jobs run.
 
 Keep one application path behind native adapters. Admission/storage, policy and

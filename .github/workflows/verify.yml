@@ -24,7 +24,7 @@ jobs:
       - name: Verify native queries and boundaries without networking
         env:
           TMPDIR: ${{ runner.temp }}
-        run: bash scripts/verify-docker.sh
+        run: bash scripts/verify-docker.sh full
       - name: Verify runtime identity, Docker input privacy and failure cleanup
         env:
           TMPDIR: ${{ runner.temp }}
