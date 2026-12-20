@@ -72,7 +72,7 @@ done
 chmod -R a+rX "$staging/source"
 if [[ $# -eq 0 ]]; then set -- quick; fi
 case $1 in
-    quick|compat|full) set -- bash scripts/verify.sh "$@" ;;
+    quick|full) set -- bash scripts/verify.sh "$@" ;;
 esac
 docker run --rm --name "$run" --label "$label" --network none \
     --env "DELIVERY_EXPECTED_HERMES=${DELIVERY_EXPECTED_HERMES-}" \

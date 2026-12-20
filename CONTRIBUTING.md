@@ -39,13 +39,12 @@ bash scripts/verify-docker.sh python -m pytest -q -p no:cacheprovider tests/test
 ```
 
 This direct pytest command is focused feedback, not runtime qualification. The
-`quick`, `compat` and `full` wrapper modes all check runtime identity, validate
-and run Doctor. The default `quick` checks installed commands, native lifecycle,
-policy isolation, write boundaries and refusals. `compat` adds runtime-sensitive
-cases including schema, WAL, worker, review, profile and CLI behavior. Use
-`bash scripts/verify-docker.sh full` to reproduce the unfiltered primary job.
-Keep new runtime-sensitive tests in the compatibility selection in `scripts/verify.sh`.
-Do not repeat a full run for review when the existing evidence answers the question.
+`quick` and `full` wrapper modes both check runtime identity, validate and run
+Doctor. The default `quick` checks installed commands, native lifecycle, policy
+isolation, write boundaries and refusals; it is local feedback only. Use
+`bash scripts/verify-docker.sh full` to reproduce a CI job: it runs every test
+without a filter. Do not repeat a full run for review when the existing evidence
+answers the question.
 
 `DELIVERY_EXPECTED_HERMES` is required for canonical verification: a literal stock
 release tag `vX.Y.Z`, without spaces, prerelease or build suffixes. It comes from
@@ -111,8 +110,8 @@ cleanup preserved. The matching-target canonical run supplies the positive case.
 ## CI and design
 
 The `verify` workflow runs all six stock release targets on PRs and on pushes to
-main, without duplicate feature-branch push suites. v1.0.7 runs `full`; all
-five 0.x targets run `compat`. Every job retains native admission, manifest,
+main, without duplicate feature-branch push suites. Every target runs `full`, the
+unfiltered suite. Every job retains native admission, manifest,
 validation, Doctor, input privacy, runtime mismatch and cleanup checks. Hosted results
 are separate from local verification; do not claim a pass before the jobs run.
 
