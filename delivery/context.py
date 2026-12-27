@@ -44,7 +44,31 @@ def event_for(events: list[dict], run: dict, kind: str) -> dict | None:
     return matching[0]
 
 
+# Native events that open or close a review round; runs use the same words as outcomes.
+# A claim or a retry only says who is working, not which round it belongs to.
+ROUND_KINDS = ("review_requested", "changes_requested", "review_reopened", "completed")
+
+
+def last_transition(events: list[dict], before: int | None = None) -> dict | None:
+    """The latest round event, or the latest one preceding the claim of run ``before``.
+
+    Native reopens belong to the task, not to a run, so only event order places
+    them among handoffs and claims. Without such a claim, all history counts.
+    """
+    claims = [e["id"] for e in events if e["kind"] == "claimed" and e["run_id"] == before]
+    return next((e for e in reversed(events)
+                 if e["kind"] in ROUND_KINDS and (not claims or e["id"] < claims[0])), None)
+
+
 def handoff_before(runs: list[dict], events: list[dict], before: int) -> dict:
+    """The handoff still current for run ``before``; any later round event retires it."""
+    handoff, requested = latest_handoff(runs, events, before)
+    if last_transition(events, before) is not requested:
+        raise QueryError("handoff_stale")
+    return handoff
+
+
+def latest_handoff(runs: list[dict], events: list[dict], before: int) -> tuple[dict, dict]:
     prior = [r for r in runs if r["id"] < before]
     handoffs = [r for r in prior if r["outcome"] == "review_requested"]
     if not handoffs:
@@ -55,9 +79,26 @@ def handoff_before(runs: list[dict], events: list[dict], before: int) -> dict:
     requested = event_for(events, handoff, "review_requested")
     if not requested or requested["payload"].get("implementer") != handoff["profile"] or not profile(handoff["profile"]):
         raise QueryError("handoff_provenance_missing")
-    if any(r["id"] > handoff["id"] and r["outcome"] == "changes_requested" for r in prior):
+    if any(r["id"] > handoff["id"] and r["outcome"] in ROUND_KINDS for r in prior):
         raise QueryError("handoff_stale")
-    return handoff
+    return handoff, requested
+
+
+def reopened(runs: list[dict], events: list[dict], before: int, owner: object) -> bool:
+    """Whether the current round began with a native reopen returning work to ``owner``.
+
+    A reopen names an owner only when it directly follows the handoff it withdrew
+    and that handoff, the reopen and the current owner agree on the implementer.
+    """
+    boundary = last_transition(events, before)
+    if boundary is None or boundary["kind"] != "review_reopened":
+        return False
+    handoff, requested = latest_handoff(runs, events, before)
+    withdrawn = last_transition([e for e in events if e["id"] < boundary["id"]])
+    implementer = boundary["payload"].get("implementer")
+    if withdrawn is not requested or not owner == handoff["profile"] == implementer:
+        raise QueryError("reopen_provenance_missing")
+    return True
 
 
 def run_role(run: dict, events: list[dict]) -> str:
@@ -79,31 +120,54 @@ def phase(task: dict, runs: list[dict], events: list[dict]) -> tuple[str, dict |
         if run["status"] != "running" or run["outcome"] is not None or not profile(run["profile"]):
             raise QueryError("active_run_inconsistent")
         role = run_role(run, events)
-        prior = [r for r in runs if r["id"] < run["id"]]
-        if role == "builder" and prior and prior[-1]["outcome"] == "changes_requested":
-            changes = event_for(events, prior[-1], "changes_requested")
-            if not changes or changes["payload"].get("implementer") != run["profile"]:
-                raise QueryError("return_provenance_missing")
-            role = "returned_builder"
-        return role, run
+        if last_transition(events) is not last_transition(events, run["id"]):
+            raise QueryError("active_run_inconsistent")
+        return (builder_role(run, runs, events) if role == "builder" else role), run
     if active:
         raise QueryError("active_run_inconsistent")
     return closed_phase(task, runs, events)
 
 
+def builder_role(run: dict, runs: list[dict], events: list[dict]) -> str:
+    """Why this builder has the work: a first pass, a reviewer's return or a native reopen."""
+    if reopened(runs, events, run["id"], run["profile"]):
+        return "reopened_builder"
+    start = last_transition(events, run["id"])
+    prior = [r for r in runs if r["id"] < run["id"]]
+    if prior and prior[-1]["outcome"] == "changes_requested":
+        changes = event_for(events, prior[-1], "changes_requested")
+        if not changes or changes is not start or changes["payload"].get("implementer") != run["profile"]:
+            raise QueryError("return_provenance_missing")
+        return "returned_builder"
+    # A builder claim on a still-pending handoff has lost the record of what withdrew it.
+    outcomes = [r["outcome"] for r in prior if r["outcome"] in ROUND_KINDS]
+    if (start and start["kind"] == "review_requested") or outcomes[-1:] == ["review_requested"]:
+        raise QueryError("reopen_provenance_missing")
+    return "builder"
+
+
 def closed_phase(task: dict, runs: list[dict], events: list[dict]) -> tuple[str, dict | None]:
     latest = runs[-1] if runs else None
     if latest and task["status"] == "done" and latest["outcome"] == "completed":
-        if latest["status"] != "done" or not event_for(events, latest, "completed"):
+        completed = event_for(events, latest, "completed")
+        if latest["status"] != "done" or not completed or completed is not last_transition(events):
             raise QueryError("completion_provenance_missing")
         return "completed", latest
     if latest and task["status"] == "review" and latest["outcome"] == "review_requested":
         handoff_before(runs, events, latest["id"] + 1)
         return "awaiting_reviewer", latest
-    if latest and latest["outcome"] == "changes_requested" and task["status"] in {"ready", "todo"}:
+    if latest and task["status"] in {"ready", "todo"}:
+        return queued_role(task, latest, runs, events), None
+    raise QueryError("phase_evidence_incomplete")
+
+
+def queued_role(task: dict, latest: dict, runs: list[dict], events: list[dict]) -> str:
+    if reopened(runs, events, latest["id"] + 1, task["assignee"]):
+        return "reopened_builder"
+    if latest["outcome"] == "changes_requested":
         changes = event_for(events, latest, "changes_requested")
-        if changes and changes["payload"].get("implementer") == task["assignee"]:
-            return "returned_builder", None
+        if changes and changes is last_transition(events) and changes["payload"].get("implementer") == task["assignee"]:
+            return "returned_builder"
     raise QueryError("phase_evidence_incomplete")
 
 

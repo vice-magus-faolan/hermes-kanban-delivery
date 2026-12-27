@@ -380,6 +380,231 @@ def test_pending_and_returned_owner(native):
     assert view["artifact"] is None
 
 
+def reopen(native):
+    assert native.kb.reopen_review_task(native.conn, native.task) is True
+
+
+def assert_reopened(view, run_id=None):
+    """Work belongs to the builder, and nothing from the withdrawn handoff is current."""
+    assert view["phase"] == "reopened_builder" and view["next_owner"] == "builder", view
+    assert (view["actor"], view["run_id"]) == (("builder", run_id) if run_id else (None, None))
+    assert view["artifact"] is None and view["artifact_run_id"] is None
+    assert view["review"] == {"state": "not_recorded"}
+    assert view["diagnostics"] == ["artifact_not_current"]
+
+
+def assert_unknown(view, diagnostic):
+    assert view["phase"] == "unknown" and view["diagnostics"] == [diagnostic], view
+    for field in ("actor", "run_id", "next_owner", "artifact", "artifact_run_id"):
+        assert view[field] is None, field
+    assert view["review"] == {"state": "unknown"}
+
+
+def test_reopened_review_names_builder_until_fresh_handoff_and_verdict(native):
+    native.claim()
+    native.handoff()
+    reopen(native)
+    history = tuple(native.conn.iterdump())
+    result = native.query()
+    assert_reopened(result["context"])
+    assert native.public_cli() == result
+    assert result["effect_clearance"] == "not_established"
+    assert tuple(native.conn.iterdump()) == history
+
+    builder_run = native.claim()
+    result = native.query()
+    assert_reopened(result["context"], builder_run)
+    assert native.public_cli() == result
+
+    native.handoff({"commit": OTHER})
+    fresh = {"kind": "git", "commit": OTHER}
+    view = native.query()["context"]
+    assert (view["phase"], view["next_owner"]) == ("awaiting_reviewer", "reviewer")
+    assert (view["artifact"], view["artifact_run_id"]) == (fresh, builder_run)
+    native.claim(review=True)
+    view = native.query()["context"]
+    assert (view["phase"], view["artifact"]) == ("reviewer", fresh)
+    assert view["review"] == {"state": "not_recorded"}
+    native.complete({"approved": True, "review_outcome": "approved", "reviewed_commit": OTHER})
+    view = native.query()["context"]
+    assert (view["phase"], view["next_owner"], view["artifact"]) == ("completed", None, fresh)
+    assert view["review"]["state"] == "recorded" and view["review"]["artifact"] == fresh
+
+
+def test_verdict_on_withdrawn_artifact_is_not_approval_after_reopen(native):
+    native.claim()
+    native.handoff()
+    reopen(native)
+    native.claim()
+    native.handoff({"commit": OTHER})
+    native.claim(review=True)
+    native.complete()  # Approves the first round's SHA.
+    view = native.query()["context"]
+    assert view["artifact"]["commit"] == OTHER
+    assert view["review"] == {"state": "invalid", "diagnostics": ["review_artifact_mismatch"]}
+
+
+def test_reopen_and_changes_request_remain_distinct_rounds(native):
+    native.claim()
+    native.handoff()
+    reopen(native)
+    native.claim()
+    native.handoff({"commit": OTHER})
+    native.claim(review=True)
+    assert native.kb.request_changes(native.conn, native.task, reason="Synthetic rework", expected_run_id=native.run)[0]
+    view = native.query()["context"]
+    assert (view["phase"], view["next_owner"]) == ("returned_builder", "builder")
+    native.claim()
+    assert native.query()["context"]["phase"] == "returned_builder"
+    native.handoff({"commit": "c" * 40})
+    reopen(native)
+    assert_reopened(native.query()["context"])
+
+
+def test_reopen_survives_reclaimed_reviewer_and_builder_runs(native):
+    native.claim()
+    native.handoff()
+    native.claim(review=True)
+    assert native.kb.reclaim_task(native.conn, native.task)
+    reopen(native)
+    assert_reopened(native.query()["context"])
+    native.claim()
+    assert native.kb.reclaim_task(native.conn, native.task)
+    assert_reopened(native.query()["context"])
+    retry = native.claim()
+    assert_reopened(native.query()["context"], retry)
+
+
+def test_handoff_without_a_run_does_not_revive_reopened_artifact(native):
+    native.claim()
+    native.handoff()
+    reopen(native)
+    # Stock records only a task-scoped event when no run, summary or metadata exists.
+    assert native.kb.request_review(native.conn, native.task, reviewer="reviewer")
+    assert_unknown(native.query()["context"], "handoff_stale")
+    native.claim(review=True)
+    view = native.query()["context"]
+    assert view["phase"] == "reviewer" and view["artifact"] is None
+    assert view["diagnostics"] == ["handoff_stale"]
+    native.complete()  # Approves the withdrawn SHA.
+    view = native.query()["context"]
+    assert view["artifact"] is None
+    assert view["review"] == {"state": "invalid", "diagnostics": ["review_handoff_missing"]}
+
+
+def test_reopen_without_recorded_implementer_names_no_owner(native):
+    assert native.kb.assign_task(native.conn, native.task, None)
+    native.claim()
+    native.handoff()
+    reopen(native)
+    payload, = native.conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='review_reopened'",
+                                   (native.task,)).fetchone()
+    assert payload is None
+    assert_unknown(native.query()["context"], "handoff_provenance_missing")
+
+
+def test_reassigned_reopen_names_no_owner(native):
+    native.claim()
+    native.handoff()
+    reopen(native)
+    assert native.kb.assign_task(native.conn, native.task, "outsider")
+    assert_unknown(native.query()["context"], "reopen_provenance_missing")
+    native.claim()
+    assert_unknown(native.query()["context"], "reopen_provenance_missing")
+
+
+def test_adverse_reopen_history_is_unknown(native, service):
+    """Damage real native histories in memory; each permutation reuses one store."""
+    context, store = service.context, service.store
+
+    def read():
+        runs, events = store.history(native.conn, native.task)
+        return store.task_row(native.conn, native.task), runs, events
+
+    def one(events, kind):
+        return next(e for e in events if e["kind"] == kind)
+
+    def drop(kind):
+        return lambda task, runs, events: events.remove(one(events, kind))
+
+    def attribute(kind, value):
+        return lambda task, runs, events: one(events, kind)["payload"].update(implementer=value)
+
+    def forget(task, runs, events):
+        one(events, "review_reopened")["payload"].clear()
+
+    def append(kind):
+        return lambda task, runs, events: events.append(
+            {"id": events[-1]["id"] + 1, "run_id": None, "kind": kind, "payload": {"implementer": "builder"}})
+
+    def repeat(task, runs, events):
+        reopened = one(events, "review_reopened")
+        events.insert(events.index(reopened), {**reopened, "id": reopened["id"] - 0.5})
+
+    def precede(task, runs, events):
+        """The only reopen is recorded before the handoff it would have to withdraw."""
+        reopened = one(events, "review_reopened")
+        events.remove(reopened)
+        requested = one(events, "review_requested")
+        events.insert(events.index(requested), {**reopened, "id": requested["id"] - 0.5})
+
+    def status(value):
+        return lambda task, runs, events: task.update(status=value)
+
+    def later_outcome(value):
+        return lambda task, runs, events: runs.append(
+            {**runs[0], "id": runs[-1]["id"] + 1, "outcome": value, "metadata": {}})
+
+    provenance = "reopen_provenance_missing"
+    shared = [(attribute("review_reopened", "outsider"), provenance), (forget, provenance),
+              (attribute("review_reopened", ["builder"]), provenance), (repeat, provenance),
+              (attribute("review_requested", "outsider"), "handoff_provenance_missing"),
+              (drop("review_requested"), "handoff_provenance_missing")]
+    queued = [(drop("review_reopened"), "phase_evidence_incomplete"), (precede, "phase_evidence_incomplete"),
+              (append("changes_requested"), "phase_evidence_incomplete"),
+              (append("review_requested"), "phase_evidence_incomplete"),
+              (append("completed"), "phase_evidence_incomplete"),
+              (status("review"), "handoff_stale"), (status("blocked"), "phase_evidence_incomplete"),
+              (later_outcome("changes_requested"), "handoff_stale"),
+              (later_outcome("completed"), "handoff_stale"),
+              (later_outcome("review_requested"), "handoff_provenance_missing")]
+    claimed = [(drop("review_reopened"), provenance), (precede, provenance),
+               (append("review_reopened"), "active_run_inconsistent"),
+               (append("changes_requested"), "active_run_inconsistent")]
+
+    def judge(changes):
+        policy = {"state": "valid", "config": git_policy()}
+        assert context.project(*read(), policy)["phase"] == "reopened_builder"
+        for damage, diagnostic in changes:
+            history = read()
+            damage(*history)
+            assert_unknown(context.project(*history, policy), diagnostic)
+
+    native.claim()
+    native.handoff()
+    reopen(native)
+    task, runs, events = read()
+    task["status"] = "todo"  # Stock parks a reopened task here while a parent is unfinished.
+    assert_reopened(context.project(task, runs, events, {}))
+    judge(shared + queued)
+    native.claim()
+    judge(shared + claimed)
+
+
+def test_later_round_event_withholds_recorded_approval(native, service):
+    native.claim()
+    native.handoff()
+    native.claim(review=True)
+    native.complete()
+    assert native.query()["context"]["review"]["state"] == "recorded"
+    runs, events = service.store.history(native.conn, native.task)
+    task = service.store.task_row(native.conn, native.task)
+    events.append({"id": events[-1]["id"] + 1, "run_id": None, "kind": "review_reopened",
+                   "payload": {"implementer": "builder"}})
+    policy = {"state": "valid", "config": git_policy()}
+    assert_unknown(service.context.project(task, runs, events, policy), "completion_provenance_missing")
+
+
 @pytest.mark.parametrize("transport", ["local", "ssh"])
 def test_policy_source_and_pr_only(native, transport):
     declared = git_policy(transport)

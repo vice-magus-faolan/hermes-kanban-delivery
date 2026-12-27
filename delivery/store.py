@@ -17,7 +17,7 @@ from .values import BOARD, TASK, QueryError, literal, object_json
 PINS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB")
 MAX_RUNS = 128
 MAX_EVENTS = 512
-EVENT_KINDS = ("claimed", "review_requested", "changes_requested", "completed")
+EVENT_KINDS = ("claimed", "review_requested", "changes_requested", "review_reopened", "completed")
 SQLITE_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 # Match the SELECTs below, not a release fingerprint or the full native schema.
@@ -171,7 +171,7 @@ def history(conn, task_id: str) -> tuple[list[dict], list[dict]]:
         "SELECT id AS id,run_id AS run_id,kind AS kind,"
         "CASE WHEN length(payload)<=65536 THEN payload ELSE '{}' END AS payload,"
         "length(payload) AS payload_size FROM task_events WHERE task_id=? "
-        "AND kind IN (?,?,?,?) ORDER BY id LIMIT ?", (task_id, *EVENT_KINDS, MAX_EVENTS + 1),
+        "AND kind IN (?,?,?,?,?) ORDER BY id LIMIT ?", (task_id, *EVENT_KINDS, MAX_EVENTS + 1),
     ).fetchall()
     if len(runs) > MAX_RUNS or len(events) > MAX_EVENTS:
         raise QueryError("history_limit")

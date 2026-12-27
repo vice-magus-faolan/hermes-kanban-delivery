@@ -339,9 +339,40 @@ but the context query still reports accessible native task information. Check th
 file's read permissions or reduce the JSON nesting, respectively. Native store
 failures and access fences remain separate query errors.
 
-Context reports native builder, reviewer, returned-builder, awaiting-reviewer or
-completed phase, actor/run, declared source, next assigned owner and available
-exact artifact identity. Git commits must be full lowercase SHA-1 identifiers.
+Context reports the native phase, actor/run, declared source, next assigned owner
+and available exact artifact identity:
+
+| `phase` | Native evidence | `next_owner` |
+| --- | --- | --- |
+| `builder` | Claimed for a first pass, or for work with no pending or returned handoff. | the builder |
+| `awaiting_reviewer` | A handoff is pending and unclaimed. | the assigned reviewer |
+| `reviewer` | Claimed from the review column. | the reviewer |
+| `returned_builder` | The reviewer's own run ended in `changes_requested`. | the builder named by that event |
+| `reopened_builder` | A pending review was withdrawn with the native reopen (`review_reopened`). This is not a reviewer verdict. | the builder who made that handoff |
+| `completed` | The latest run completed the task. | none |
+| `unknown` | Evidence is missing, conflicting or over a limit; see `diagnostics`. | none |
+
+`returned_builder` and `reopened_builder` apply while the work is queued (`actor`
+and `run_id` are `null`) and after the builder claims it. A reopened round lasts
+through crashed or reclaimed runs until a fresh handoff. A reviewer's return is
+recognized only directly after the reviewer's run: a retry after the returned
+builder's run ends is `unknown` while queued and `builder` once claimed.
+
+For `reopened_builder`, the reopen must directly follow the handoff it withdrew,
+and the handoff, the reopen and the current assignee or claimant must name the
+same builder. Otherwise the phase is `unknown`, usually with
+`reopen_provenance_missing`; that includes a task reassigned after the reopen and
+a builder claim on a handoff that nothing withdrew. The next owner is an
+observation, not permission to act.
+
+A handoff is current only until the next native handoff, changes request, reopen
+or completion. After a reopen, the earlier artifact and any verdict on it are
+withheld (`artifact_not_current` or `handoff_stale`), while the native records
+stay as they were. The next round needs its own handoff and verdict. A native
+review request made without a run, summary or metadata records no artifact, so it
+never brings the earlier one back.
+
+Git commits must be full lowercase SHA-1 identifiers.
 Report handoffs must explicitly declare `artifact_kind: report` with a nonempty
 `artifacts` list of `{path, sha256}`; completed review uses `reviewed_artifacts`.
 Report paths are identities only: files are never fetched or hashed by queries.
@@ -392,8 +423,8 @@ and the `delivery_context` tool give the same reply, for example:
 }
 ```
 
-`recorded` applies to the latest valid handoff. Each of these is not a recorded
-review: `approved` other than JSON `true` or a missing `review_outcome:
+`recorded` applies only to a handoff that is still current. Each of these is not a
+recorded review: `approved` other than JSON `true` or a missing `review_outcome:
 "approved"` (`unknown`, `explicit_review_missing`); a reviewed commit or report
 digest differing from the handoff (`review_artifact_mismatch`); a builder
 reviewing its own handoff (`review_not_independent`); a reviewer outside the
@@ -454,8 +485,9 @@ For an additional profile-local narrowing, configure plugin setting
 native board scope, and an empty list denies every board. Runtime arguments cannot
 select files, databases, profiles or policy paths. Canonical stores outside the
 resolved shared root, redirected symlinks and mismatched environment pins fail
-closed. Native Kanban remains the only lifecycle authority; the review recorder
-and Outcome Loop retain their own responsibilities.
+closed. Native Kanban remains the only lifecycle authority: its own tools record
+handoffs, changes requests, reopens and verdicts, and this plugin only reads them.
+Outcome Loop retains its own responsibilities.
 
 No task bodies, titles, comments, transcripts, arbitrary metadata or command
 strings are exposed. No repository/Git/SSH/subprocess/network operations occur

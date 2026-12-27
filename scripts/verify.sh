@@ -32,7 +32,7 @@ python -m hermes_cli.main plugins doctor /source --ci
 # Keep local feedback small. Every CI job runs full, which discovers every
 # test without a filter.
 smoke='selected_mount or native_safe or manifest_admits or pinned_install or native_phase or'
-smoke+=' pending_and_returned or ambiguity or local_target_integration or invalid_integration or'
+smoke+=' pending_and_returned or reopen or later_round_event or ambiguity or local_target_integration or invalid_integration or'
 smoke+=' bad_siblings or worker_pin_defaults or registered_query_has_no_effect_attempts or'
 smoke+=' policy_validate_reads_once or policy_sync_attempts or policy_invariants'
 printf 'Verification suite: %s\n' "${1:-full}"
