@@ -11,8 +11,8 @@ an owned scratch directory. Product tests execute only in disposable non-root,
 network-denied containers. Online image bootstrap uses unmodified official Hermes
 tags and the release's frozen PM environment builder with its default pinned
 interpreter, preserving lock overrides;
-plugin test dependencies are pinned in `requirements-test.txt`. For v0.23.6 and
-v1.0.7, the build packages only the plugin files in a disposable Git source. It
+plugin test dependencies are pinned in `requirements-test.txt`. For v0.23.6,
+v1.0.7 and v1.0.8, the build packages only the plugin files in a disposable Git source. It
 runs native `plugins install --ref … --enable` as uid 65532 from an empty home,
 then verifies the checked-out pin and runs a fresh enabled listing. The other
 targets retain native enablement from a staged directory. Offline tests use the installed
@@ -23,8 +23,8 @@ credentials, board state or Docker socket is mounted.
 ```sh
 export TMPDIR="$HOME/.cache/kanban-delivery-tests"
 mkdir -p "$TMPDIR"
-# Select v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6 or v1.0.7.
-export DELIVERY_EXPECTED_HERMES=v1.0.7
+# Select v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6, v1.0.7 or v1.0.8.
+export DELIVERY_EXPECTED_HERMES=v1.0.8
 export DELIVERY_TEST_IMAGE="hermes-kanban-delivery:$DELIVERY_EXPECTED_HERMES"
 docker build --build-arg HERMES_REF="$DELIVERY_EXPECTED_HERMES" -t "$DELIVERY_TEST_IMAGE" -f docker/Dockerfile .
 bash scripts/verify-docker.sh  # quick: normal local verification
@@ -67,11 +67,11 @@ no tests discovered is an error. Native fixtures produce lifecycle states throug
 stock APIs, exercise registered tools and actual CLI adapters, and contrast
 privacy/fences/incomplete or invalid review evidence with valid positives.
 
-The v0.23.6 and v1.0.7 first-use test checks the enabled Git pin and calls both
+The v0.23.6, v1.0.7 and v1.0.8 first-use test checks the enabled Git pin and calls both
 public commands in fresh processes against a native task. It verifies the
 selected policy, task identity and phase, observation-only status and unchanged
 records. Every target judges the real manifest with its own `requires_hermes`
-gate: all six targets are admitted, untested 1.0.x and later releases are not.
+gate: all seven targets are admitted, untested 1.0.x and later releases are not.
 
 Field permutations call the policy validator directly. Most adapter tests run
 through the installed parser and handler in the test process, checking JSON,
@@ -86,7 +86,7 @@ and contrast contention, stale inputs and failed publication with a real apply.
 
 The application-effects check observes attempted process/network/filesystem/SQLite
 effects at the Python audit boundary; SQLite-managed reader WAL/SHM bookkeeping
-is permitted. On v1.0.7, the query audit fixture keeps digest checking active
+is permitted. On v1.0.7 and v1.0.8, the query audit fixture keeps digest checking active
 for the copied profile config with a future file timestamp. Otherwise the native
 cache key can change as the file ages past two seconds and Hermes can attempt
 a config backup in the middle of the audit. These checks cover a stable loaded
@@ -109,7 +109,7 @@ cleanup preserved. The matching-target canonical run supplies the positive case.
 
 ## CI and design
 
-The `verify` workflow runs all six stock release targets on PRs and on pushes to
+The `verify` workflow runs all seven stock release targets on PRs and on pushes to
 main, without duplicate feature-branch push suites. Every target runs `full`, the
 unfiltered suite. Every job retains native admission, manifest,
 validation, Doctor, input privacy, runtime mismatch and cleanup checks. Hosted results
