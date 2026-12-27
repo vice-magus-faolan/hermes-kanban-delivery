@@ -24,7 +24,7 @@ from hermes_cli.kanban_db_connect import connect
 from hermes_cli.sqlite_safe_read import connect_tracked, has_live_connection
 
 ROOT = Path(__file__).resolve().parents[1]
-FIRST_USE_TARGETS = {"v0.23.6", "v1.0.7"}
+FIRST_USE_TARGETS = {"v0.23.6", "v1.0.7", "v1.0.8"}
 SHA = "a" * 40
 OTHER = "b" * 40
 AUDIT: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("query_audit", default=None)
@@ -245,11 +245,11 @@ def native(tmp_path, monkeypatch, installed):
 
 @pytest.fixture
 def stable_profile(native):
-    # Stock 1.0.7 drops the fresh-file digest from its cache key after two
+    # Stock 1.0.7 and 1.0.8 drop the fresh-file digest from the cache key after two
     # seconds. Crossing that boundary re-enters Hermes' config backup code
     # even for identical bytes. Keep digest checking active for the audit.
     # No plugin query is primed and the audit still rejects every mkdir.
-    if os.environ["DELIVERY_EXPECTED_HERMES"] == "v1.0.7":
+    if os.environ["DELIVERY_EXPECTED_HERMES"] in {"v1.0.7", "v1.0.8"}:
         from hermes_cli.config import load_config
         config = native.home / "config.yaml"
         stamp = config.stat().st_ctime + 3600
@@ -285,15 +285,15 @@ def test_manifest_admits_only_the_tested_lines():
     assert requires_hermes_error(manifest) is None
     assert f"v{running_hermes_version()}" == os.environ["DELIVERY_EXPECTED_HERMES"]
     spec = manifest["requires_hermes"]
-    for tested in ("0.22.2", "0.22.5", "0.23.1", "0.23.3", "0.23.6", "1.0.7"):
+    for tested in ("0.22.2", "0.22.5", "0.23.1", "0.23.3", "0.23.6", "1.0.7", "1.0.8"):
         assert version_satisfies(spec, tested), tested
     # No 0.24 or later 0.x release exists; the gate cannot express a union of ranges.
-    for untested in ("0.22.1", "1.0.0", "1.0.6", "1.0.8", "1.1.0", "2.0.0"):
+    for untested in ("0.22.1", "1.0.0", "1.0.6", "1.0.9", "1.1.0", "2.0.0"):
         assert not version_satisfies(spec, untested), untested
 
 
 @pytest.mark.skipif(os.environ.get("DELIVERY_EXPECTED_HERMES") not in FIRST_USE_TARGETS,
-                    reason="pinned native first use is verified on stock v0.23.6 and v1.0.7")
+                    reason="pinned native first use is verified on stock v0.23.6, v1.0.7 and v1.0.8")
 def test_pinned_install_answers_first_queries(native, capsys):
     assert os.getuid() == 65532
     revision = Path("/opt/fixture/revision").read_text().strip()

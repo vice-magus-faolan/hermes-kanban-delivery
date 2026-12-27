@@ -60,15 +60,15 @@ files or force a journal change to make an observation succeed.
 ## Install and query
 
 This is a native directory plugin with no third-party Python runtime dependencies.
-The test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6
-and v1.0.7 on Linux x86-64. The pinned first-use check below is for v0.23.6 and
-v1.0.7; the older targets test admission and queries from the installed
+The test targets are stock Hermes v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6,
+v1.0.7 and v1.0.8 on Linux x86-64. The pinned first-use check below is for v0.23.6,
+v1.0.7 and v1.0.8; the older targets test admission and queries from the installed
 directory. Other releases and architectures are not verified. The manifest's
-`requires_hermes` admits every release from v0.22.2 up to v1.0.7 except v1.0.0
+`requires_hermes` admits every release from v0.22.2 up to v1.0.8 except v1.0.0
 through v1.0.6. The native gate can't express a union of ranges, so untested 0.x
 releases, including any future v0.24 or later 0.x release, are admitted too.
 
-### First use on stock Hermes v0.23.6 or v1.0.7
+### First use on stock Hermes v0.23.6, v1.0.7 or v1.0.8
 
 Run as the board database owner, without `sudo`. Use the same Hermes profile for
 installation and queries. The CLI requires normal in-process plugin loading (the
@@ -77,8 +77,8 @@ Do not relax a profile's isolation to make the commands appear.
 
 For a new installation, choose a trusted full commit SHA. This example pins an
 older delivered revision for the two selected-board queries on v0.23.6. Its
-manifest excludes 1.x, so on v1.0.7 choose a trusted revision whose
-`plugin.yaml` admits v1.0.7. For whole-policy validation or synchronization,
+manifest excludes 1.x, so on v1.0.7 or v1.0.8 choose a trusted revision whose
+`plugin.yaml` admits that release. For whole-policy validation or synchronization,
 choose a trusted revision that includes the respective command. Review the
 source before enabling it:
 
@@ -93,9 +93,9 @@ Check that the fresh listing shows `kanban-delivery` enabled at the expected
 not prove activation. On stock v0.23.6 the separate `--no-enable` install
 succeeded in isolated checks, but the later `plugins enable` refused with
 `SelectionRaced` (configuration digest mismatch). This is not a fix for that
-two-command path, which was not exercised on v1.0.7. If admission refuses,
+two-command path, which was not exercised on v1.0.7 or v1.0.8. If admission refuses,
 stop; don't force installation or edit the plugin selection by hand. On
-v1.0.7 the combined command can pause at `Waiting for the default plugin
+v1.0.7 and v1.0.8 the combined command can pause at `Waiting for the default plugin
 install to finish…` (about 100 seconds in isolated checks) before it reports
 the plugin enabled. CI uses the same one-command installer with a
 local Git source containing the candidate's packaged bytes, then runs fresh
@@ -508,8 +508,8 @@ report lists to 16 identities. Diagnostics are code-authored, never raw exceptio
 
 Stock native `connect` can initialize/migrate, and `kanban_show` includes prose,
 unrelated role history and a capped event tail. `delivery/store.py` is therefore
-a narrow read-only SQLite compatibility adapter for the six tested release
-schemas (v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6 and v1.0.7). It uses
+a narrow read-only SQLite compatibility adapter for the seven tested release
+schemas (v0.22.2, v0.22.5, v0.23.1, v0.23.3, v0.23.6, v1.0.7 and v1.0.8). It uses
 task-local parameterized SELECTs in one snapshot, `mode=ro` and `query_only`,
 without schema repair or lifecycle SQL writes. Native profile/root
 and dispatcher-ownership helpers retain their existing scope semantics. Required
